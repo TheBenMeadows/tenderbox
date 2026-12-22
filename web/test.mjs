@@ -1,0 +1,58 @@
+// Headless checks for the web page's client code (tenderbox.js).
+//
+//   cd web && npm install && node test.mjs [contract id]
+//
+// 1. The browser commitment function matches the fixed vector that the
+//    contract tests and scripts/commitment.sh also check.
+// 2. With a contract id (argument or TENDERBOX_CONTRACT), read-only calls run
+//    against that testnet contract, and the contract's own `commitment` view
+//    must agree with the local function on random inputs, which also checks
+//    how the page encodes u64, address, i128 and bytes arguments.
+import * as sdk from "@stellar/stellar-sdk";
+import * as tb from "./tenderbox.js";
+
+let failed = 0;
+function check(name, ok, detail = "") {
+  console.log(`${ok ? "ok  " : "FAIL"}  ${name}${detail ? "  " + detail : ""}`);
+  if (!ok) failed++;
+}
+
+const VECTOR = "c220572aa00fe37521a2cee86d5f2347cf13995364d5c87f523fd146c3958fef";
+const addr = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7";
+const got = await tb.commitment(7n, addr, 3n, 1250000n, "ab".repeat(32));
+check("commitment matches the fixed vector", got === VECTOR, got);
+check("amount parsing", tb.parseAmount("2.5") === 25000000n && tb.fmt(25000000n) === "2.5");
+check("random salts are 32 bytes", /^[0-9a-f]{64}$/.test(tb.randomSalt()));
+
+const contract = process.argv[2] || process.env.TENDERBOX_CONTRACT;
+if (contract) {
+  const net = tb.TESTNET;
+  const count = await tb.read(sdk, net, contract, "count");
+  check("count", typeof count === "bigint" && count >= 1n, String(count));
+  const a = await tb.read(sdk, net, contract, "auction", { id: 1n });
+  check("auction 1 decodes", typeof a.terms.supply === "bigint" && a.seller.startsWith("G"), `seller ${a.seller}`);
+  const book = await tb.read(sdk, net, contract, "book", { id: 1n });
+  check("book decodes", Array.isArray(book), `${book.length} entries`);
+  const phase = await tb.read(sdk, net, contract, "phase", { id: 1n });
+  check("phase decodes", Number(phase) >= 0 && Number(phase) <= 3, String(phase));
+  for (let i = 0; i < 3; i++) {
+    const v = {
+      id: BigInt(1 + Math.floor(Math.random() * 1e9)),
+      bidder: sdk.Keypair.random().publicKey(),
+      quantity: BigInt(Math.floor(Math.random() * 1e15)),
+      price: BigInt(1 + Math.floor(Math.random() * 1e6)),
+      salt: tb.randomSalt(),
+    };
+    const onChain = tb.bytesToHex(await tb.read(sdk, net, contract, "commitment", v));
+    const local = await tb.commitment(v.id, v.bidder, v.quantity, v.price, v.salt);
+    check(`contract commitment view agrees (case ${i + 1})`, onChain === local, local);
+  }
+} else {
+  console.log("skip  read-only testnet calls (pass a contract id)");
+}
+
+if (failed) {
+  console.log(`${failed} check(s) failed`);
+  process.exit(1);
+}
+console.log("all checks passed");

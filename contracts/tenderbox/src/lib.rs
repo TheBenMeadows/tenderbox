@@ -1,18 +1,31 @@
-//! Tenderbox: sealed-bid uniform-price auctions for any Soroban token.
+//! Tenderbox: sealed-bid uniform-price auctions for Stellar tokens.
 //!
 //! A seller escrows `supply` units of a lot token and names a payment token.
 //! During the commit window each bidder sends a deposit in the payment token
 //! together with the SHA-256 commitment of a (quantity, price per unit, salt)
 //! triple. During the reveal window bidders disclose the triple. After the
 //! reveal window anyone can settle: units go to the highest prices first (the
-//! earlier bid wins a tie), and every winner pays the same price per unit, the
-//! highest price that lost a unit, or the reserve if no unit above the reserve
-//! went unsold. With one unit this is the second-price (Vickrey) auction.
+//! earlier commit wins a tie), and every winner pays the same price per unit,
+//! the highest price that lost a unit, or the reserve if no unit above the
+//! reserve went unsold. With one unit this is the second-price (Vickrey)
+//! auction.
 //!
-//! The contract never pays anyone during settlement. Settlement turns the
-//! escrow into credits, and each owner pulls its own credits with `withdraw`.
-//! For each token, the contract's balance always equals `owed(token)`: the
-//! deposits and lots still in escrow plus the credits not yet withdrawn.
+//! Bounded work. Commits are stored one per bidder, so any number of bidders
+//! can commit. Revealed bids at or above the reserve enter a book sorted by
+//! price. A bid is dropped from the book as soon as the bids above it hold
+//! more units than the supply, because it can then neither win a unit nor set
+//! the price. `create` requires `supply <= (BOOK_MAX - 1) * min_quantity`,
+//! so the book never holds more than `BOOK_MAX` bids and `settle` only reads and
+//! writes the book.
+//!
+//! Sealed bids. A bid that is never revealed cannot win, and it forfeits
+//! `forfeit_bps` of its deposit. Forfeits are locked in the contract for good:
+//! nobody, the seller included, can withdraw them.
+//!
+//! Payouts are pulled. After settlement each bidder calls `claim` and the
+//! seller calls `claim_seller`. Each auction keeps its own account of what it
+//! owes in each token, and for each token the contract's balance equals
+//! `owed(token) + locked(token)`.
 #![no_std]
 
 use soroban_sdk::{
@@ -20,13 +33,17 @@ use soroban_sdk::{
     BytesN, Env, Vec,
 };
 
-/// Most bids one auction accepts, so that settlement fits in one transaction.
-pub const MAX_BIDS: u32 = 32;
+/// Most revealed bids the book holds at once.
+pub const BOOK_MAX: u32 = 100;
 /// Longest commit or reveal window, in ledgers.
 pub const MAX_WINDOW: u32 = 1_000_000;
-
-const TTL_THRESHOLD: u32 = 120_960;
-const TTL_EXTEND: u32 = 535_680;
+/// Ledgers after the reveal window during which every entry an auction needs
+/// for claims stays live (7 days at 5 seconds a ledger). A claim made later
+/// still works: Soroban restores an archived entry when a transaction uses
+/// it, for a fee.
+pub const CLAIM_GRACE: u32 = 120_960;
+/// Basis points in 100 percent.
+pub const BPS: u32 = 10_000;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -43,14 +60,21 @@ pub enum Error {
     Settled = 9,
     SellerBid = 10,
     AlreadyBid = 11,
-    NoDeposit = 12,
-    TooManyBids = 13,
+    LowDeposit = 12,
+    BadMinQuantity = 13,
     NoBid = 14,
     Revealed = 15,
     BadQuantity = 16,
     BadPrice = 17,
     HashMismatch = 18,
     OverDeposit = 19,
+    BadForfeit = 20,
+    NotApproved = 21,
+    NoAllowlist = 22,
+    NotSettled = 23,
+    Claimed = 24,
+    TokenMismatch = 25,
+    BadMinDeposit = 26,
 }
 
 /// Where an auction stands at the current ledger.
@@ -64,35 +88,77 @@ pub enum Phase {
     Settled = 3,
 }
 
+/// What the seller chooses when opening an auction.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Terms {
+    pub lot_token: Address,
+    pub pay_token: Address,
+    /// Units for sale, in lot-token base units.
+    pub supply: i128,
+    /// Lowest price per unit that can win, at least 1.
+    pub reserve: i128,
+    /// Smallest quantity a bid may ask for.
+    pub min_quantity: i128,
+    /// Smallest deposit a commit may send. The contract also requires at
+    /// least `reserve * min_quantity`, the cost of the smallest valid bid.
+    pub min_deposit: i128,
+    /// Share of a deposit forfeited when the bid is never revealed, in basis
+    /// points (0 to 10000).
+    pub forfeit_bps: u32,
+    /// When true only addresses the seller approves may commit.
+    pub allowlist: bool,
+    pub commit_ledgers: u32,
+    pub reveal_ledgers: u32,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Auction {
     pub seller: Address,
-    pub lot_token: Address,
-    pub pay_token: Address,
-    pub supply: i128,
-    pub reserve: i128,
+    pub terms: Terms,
+    /// Effective deposit floor: max(min_deposit, reserve * min_quantity).
+    pub deposit_floor: i128,
     /// Last ledger that accepts a commit.
     pub commit_end: u32,
     /// Last ledger that accepts a reveal.
     pub reveal_end: u32,
+    pub bid_count: u32,
+    /// Forfeits of the bids not yet revealed; final at settlement.
+    pub sealed_forfeit: i128,
     pub settled: bool,
     /// Units sold at settlement.
     pub sold: i128,
     /// Uniform price per unit paid by every winner.
     pub price: i128,
+    pub seller_claimed: bool,
+    /// What this auction still owes in the payment token and the lot token.
+    pub owed_pay: i128,
+    pub owed_lot: i128,
 }
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Bid {
-    pub bidder: Address,
     pub commitment: BytesN<32>,
     pub deposit: i128,
+    /// Commit order, 0 first. The earlier commit wins a tie.
+    pub seq: u32,
     pub revealed: bool,
     /// Valid only when `revealed`.
     pub quantity: i128,
     /// Valid only when `revealed`.
+    pub price: i128,
+    pub claimed: bool,
+}
+
+/// A revealed bid in the book.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Entry {
+    pub bidder: Address,
+    pub seq: u32,
+    pub quantity: i128,
     pub price: i128,
     /// Units won, set at settlement.
     pub filled: i128,
@@ -103,11 +169,13 @@ pub struct Bid {
 enum Key {
     Count,
     Auction(u64),
-    Bids(u64),
-    /// Credit of (owner, token).
-    Credit(Address, Address),
-    /// Everything the contract owes in one token.
+    Bid(u64, Address),
+    Book(u64),
+    Approved(u64, Address),
+    /// Everything the contract owes in one token, across auctions.
     Owed(Address),
+    /// Forfeits locked in the contract for good, per token.
+    Locked(Address),
 }
 
 #[contractevent]
@@ -120,6 +188,14 @@ pub struct Created {
     pub reserve: i128,
     pub commit_end: u32,
     pub reveal_end: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Approved {
+    #[topic]
+    pub id: u64,
+    pub bidder: Address,
 }
 
 #[contractevent]
@@ -148,84 +224,114 @@ pub struct Cleared {
     pub id: u64,
     pub sold: i128,
     pub price: i128,
+    pub forfeited: i128,
 }
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Withdrawn {
+pub struct Claimed {
     #[topic]
+    pub id: u64,
     pub owner: Address,
-    pub token: Address,
-    pub amount: i128,
+    pub lot: i128,
+    pub pay: i128,
 }
 
 #[contract]
 pub struct Tenderbox;
 
-fn bump(env: &Env, key: &Key) {
-    env.storage()
-        .persistent()
-        .extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND);
-}
-
-fn load_auction(env: &Env, id: u64) -> Result<Auction, Error> {
-    let key = Key::Auction(id);
-    let a = env
-        .storage()
-        .persistent()
-        .get(&key)
-        .ok_or(Error::NoAuction)?;
-    bump(env, &key);
-    Ok(a)
-}
-
-fn save_auction(env: &Env, id: u64, a: &Auction) {
-    let key = Key::Auction(id);
-    env.storage().persistent().set(&key, a);
-    bump(env, &key);
-}
-
-fn load_bids(env: &Env, id: u64) -> Vec<Bid> {
-    let key = Key::Bids(id);
-    match env.storage().persistent().get(&key) {
-        Some(b) => {
-            bump(env, &key);
-            b
-        }
-        None => Vec::new(env),
+/// Ledgers an auction's entries must stay live from now: its remaining
+/// windows plus the claim grace period, capped at the network maximum.
+fn ttl_target(env: &Env, a: &Auction) -> u32 {
+    let now = env.ledger().sequence();
+    let want = a.reveal_end.saturating_sub(now).saturating_add(CLAIM_GRACE);
+    let max = env.storage().max_ttl();
+    if want > max {
+        max
+    } else {
+        want
     }
 }
 
-fn save_bids(env: &Env, id: u64, bids: &Vec<Bid>) {
-    let key = Key::Bids(id);
-    env.storage().persistent().set(&key, bids);
-    bump(env, &key);
+/// Extra ledgers added whenever an entry is extended (one day at 5 seconds a
+/// ledger), so an entry is extended at most about once a day. This also keeps
+/// a transaction's rent the same between simulation and execution: for an
+/// open auction the target is a fixed ledger, and after it the entries
+/// usually sit above the threshold and are not extended at all.
+const TTL_SLACK: u32 = 17_280;
+
+fn slack(env: &Env, ttl: u32) -> u32 {
+    let max = env.storage().max_ttl();
+    let to = ttl.saturating_add(TTL_SLACK);
+    if to > max {
+        max
+    } else {
+        to
+    }
+}
+
+/// Makes sure `key` lives at least `ttl` more ledgers.
+fn keep(env: &Env, key: &Key, ttl: u32) {
+    env.storage().persistent().extend_ttl(key, ttl, slack(env, ttl));
+}
+
+fn keep_instance(env: &Env, ttl: u32) {
+    env.storage().instance().extend_ttl(ttl, slack(env, ttl));
+}
+
+fn load_auction(env: &Env, id: u64) -> Result<Auction, Error> {
+    env.storage()
+        .persistent()
+        .get(&Key::Auction(id))
+        .ok_or(Error::NoAuction)
+}
+
+/// Saves the auction and extends it, the instance and the book.
+fn save_auction(env: &Env, id: u64, a: &Auction) {
+    let ttl = ttl_target(env, a);
+    let key = Key::Auction(id);
+    env.storage().persistent().set(&key, a);
+    keep(env, &key, ttl);
+    let book = Key::Book(id);
+    if env.storage().persistent().has(&book) {
+        keep(env, &book, ttl);
+    }
+    keep_instance(env, ttl);
+}
+
+fn load_book(env: &Env, id: u64) -> Vec<Entry> {
+    env.storage()
+        .persistent()
+        .get(&Key::Book(id))
+        .unwrap_or(Vec::new(env))
+}
+
+fn save_book(env: &Env, id: u64, book: &Vec<Entry>, ttl: u32) {
+    let key = Key::Book(id);
+    env.storage().persistent().set(&key, book);
+    keep(env, &key, ttl);
+}
+
+fn save_bid(env: &Env, id: u64, bidder: &Address, b: &Bid, ttl: u32) {
+    let key = Key::Bid(id, bidder.clone());
+    env.storage().persistent().set(&key, b);
+    keep(env, &key, ttl);
 }
 
 fn get_i128(env: &Env, key: &Key) -> i128 {
     env.storage().persistent().get(key).unwrap_or(0)
 }
 
-fn set_i128(env: &Env, key: &Key, v: i128) {
+/// Adds `delta` to a per-token total and keeps it live for at least `ttl`
+/// ledgers.
+fn add_i128(env: &Env, key: &Key, delta: i128, ttl: u32) {
+    let v = get_i128(env, key) + delta;
     if v == 0 {
         env.storage().persistent().remove(key);
     } else {
         env.storage().persistent().set(key, &v);
-        bump(env, key);
+        keep(env, key, ttl);
     }
-}
-
-fn add_owed(env: &Env, token: &Address, delta: i128) {
-    let key = Key::Owed(token.clone());
-    set_i128(env, &key, get_i128(env, &key) + delta);
-}
-
-fn add_credit(env: &Env, owner: &Address, token: &Address, amount: i128) {
-    if amount == 0 {
-        return;
-    }
-    let key = Key::Credit(owner.clone(), token.clone());
-    set_i128(env, &key, get_i128(env, &key) + amount);
 }
 
 fn phase_of(env: &Env, a: &Auction) -> Phase {
@@ -238,6 +344,34 @@ fn phase_of(env: &Env, a: &Auction) -> Phase {
         Phase::Reveal
     } else {
         Phase::Ended
+    }
+}
+
+/// Floor of `amount * bps / 10000` without overflow.
+pub fn forfeit_of(amount: i128, bps: u32) -> i128 {
+    let b = bps as i128;
+    let n = BPS as i128;
+    amount / n * b + amount % n * b / n
+}
+
+/// Moves `amount` of `token` from `from` into the contract and checks that
+/// the contract's balance grew by exactly `amount`, which rules out tokens
+/// that take a fee or otherwise move a different amount.
+fn pull(env: &Env, token: &Address, from: &Address, amount: i128) -> Result<(), Error> {
+    let t = token::Client::new(env, token);
+    let me = env.current_contract_address();
+    let before = t.balance(&me);
+    t.transfer(from, &me, &amount);
+    if t.balance(&me) - before != amount {
+        return Err(Error::TokenMismatch);
+    }
+    Ok(())
+}
+
+fn push(env: &Env, token: &Address, to: &Address, amount: i128, ttl: u32) {
+    if amount > 0 {
+        token::Client::new(env, token).transfer(&env.current_contract_address(), to, &amount);
+        add_i128(env, &Key::Owed(token.clone()), -amount, ttl);
     }
 }
 
@@ -263,107 +397,158 @@ pub fn commitment_of(
     env.crypto().sha256(&pre).to_bytes()
 }
 
-/// Allocates `supply` units to the valid bids. Returns (sold, price) and sets
-/// each bid's `filled`. Valid bids are revealed bids at or above the reserve.
-fn clear(env: &Env, bids: &mut Vec<Bid>, supply: i128, reserve: i128) -> (i128, i128) {
-    // Indices of valid bids, highest price first, earlier bid first on a tie.
-    let mut order: Vec<u32> = Vec::new(env);
-    for i in 0..bids.len() {
-        let b = bids.get_unchecked(i);
-        if !b.revealed || b.price < reserve {
-            continue;
+/// Inserts a revealed bid into the book, highest price first and the earlier
+/// commit first on a tie, then drops bids from the bottom while the bids
+/// above the bottom one hold more than `supply` units.
+fn insert(book: &mut Vec<Entry>, e: Entry, supply: i128) {
+    let mut pos = book.len();
+    while pos > 0 {
+        let above = book.get_unchecked(pos - 1);
+        if above.price > e.price || (above.price == e.price && above.seq < e.seq) {
+            break;
         }
-        let mut pos = order.len();
-        while pos > 0 && bids.get_unchecked(order.get_unchecked(pos - 1)).price < b.price {
-            pos -= 1;
-        }
-        order.insert(pos, i);
+        pos -= 1;
     }
+    book.insert(pos, e);
+    loop {
+        let n = book.len();
+        if n < 2 {
+            break;
+        }
+        let mut units: i128 = 0;
+        for i in 0..n - 1 {
+            units += book.get_unchecked(i).quantity;
+        }
+        if units > supply {
+            book.pop_back();
+        } else {
+            break;
+        }
+    }
+}
+
+/// Fills the book in order and returns (sold, price).
+fn clear(book: &mut Vec<Entry>, supply: i128, reserve: i128) -> (i128, i128) {
     let mut remaining = supply;
     let mut price = reserve;
     let mut priced = false;
-    for i in order.iter() {
-        let mut b = bids.get_unchecked(i);
-        let take = if b.quantity < remaining { b.quantity } else { remaining };
-        b.filled = take;
+    for i in 0..book.len() {
+        let mut e = book.get_unchecked(i);
+        let take = if e.quantity < remaining { e.quantity } else { remaining };
+        e.filled = take;
         remaining -= take;
-        if take < b.quantity && !priced {
-            price = b.price;
+        if take < e.quantity && !priced {
+            price = e.price;
             priced = true;
         }
-        bids.set(i, b);
+        book.set(i, e);
     }
     (supply - remaining, price)
 }
 
+fn check_terms(env: &Env, t: &Terms) -> Result<i128, Error> {
+    if t.supply < 1 {
+        return Err(Error::BadSupply);
+    }
+    if t.reserve < 1 {
+        return Err(Error::BadReserve);
+    }
+    if t.min_quantity < 1 || t.min_quantity > t.supply {
+        return Err(Error::BadMinQuantity);
+    }
+    // A book that keeps a bid only while the bids above it hold at most
+    // `supply` units has at most supply / min_quantity + 1 bids.
+    match t.min_quantity.checked_mul((BOOK_MAX - 1) as i128) {
+        Some(u) if u >= t.supply => {}
+        _ => return Err(Error::BadMinQuantity),
+    }
+    if t.min_deposit < 1 {
+        return Err(Error::BadMinDeposit);
+    }
+    if t.forfeit_bps > BPS {
+        return Err(Error::BadForfeit);
+    }
+    let windows = t.commit_ledgers as u64 + t.reveal_ledgers as u64 + CLAIM_GRACE as u64;
+    if t.commit_ledgers < 1
+        || t.reveal_ledgers < 1
+        || t.commit_ledgers > MAX_WINDOW
+        || t.reveal_ledgers > MAX_WINDOW
+        || windows > env.storage().max_ttl() as u64
+    {
+        return Err(Error::BadWindows);
+    }
+    if t.lot_token == t.pay_token {
+        return Err(Error::SameToken);
+    }
+    let cheapest = t
+        .reserve
+        .checked_mul(t.min_quantity)
+        .ok_or(Error::BadReserve)?;
+    Ok(if t.min_deposit > cheapest { t.min_deposit } else { cheapest })
+}
+
 #[contractimpl]
 impl Tenderbox {
-    /// Opens an auction and moves `supply` lot tokens from the seller into
-    /// escrow. Commits are taken for `commit_ledgers` ledgers after this one,
-    /// then reveals for `reveal_ledgers` ledgers.
-    pub fn create(
-        env: Env,
-        seller: Address,
-        lot_token: Address,
-        pay_token: Address,
-        supply: i128,
-        reserve: i128,
-        commit_ledgers: u32,
-        reveal_ledgers: u32,
-    ) -> Result<u64, Error> {
+    /// Opens an auction and moves `terms.supply` lot tokens from the seller
+    /// into escrow. Commits are taken for `commit_ledgers` ledgers after this
+    /// one, then reveals for `reveal_ledgers` ledgers.
+    pub fn create(env: Env, seller: Address, terms: Terms) -> Result<u64, Error> {
         seller.require_auth();
-        if supply < 1 {
-            return Err(Error::BadSupply);
-        }
-        if reserve < 0 {
-            return Err(Error::BadReserve);
-        }
-        if commit_ledgers < 1
-            || reveal_ledgers < 1
-            || commit_ledgers > MAX_WINDOW
-            || reveal_ledgers > MAX_WINDOW
-        {
-            return Err(Error::BadWindows);
-        }
-        if lot_token == pay_token {
-            return Err(Error::SameToken);
-        }
+        let floor = check_terms(&env, &terms)?;
         let id: u64 = env.storage().instance().get(&Key::Count).unwrap_or(0) + 1;
         env.storage().instance().set(&Key::Count, &id);
-        env.storage()
-            .instance()
-            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND);
 
         let now = env.ledger().sequence();
         let a = Auction {
             seller: seller.clone(),
-            lot_token: lot_token.clone(),
-            pay_token,
-            supply,
-            reserve,
-            commit_end: now + commit_ledgers,
-            reveal_end: now + commit_ledgers + reveal_ledgers,
+            deposit_floor: floor,
+            commit_end: now + terms.commit_ledgers,
+            reveal_end: now + terms.commit_ledgers + terms.reveal_ledgers,
+            bid_count: 0,
+            sealed_forfeit: 0,
             settled: false,
             sold: 0,
             price: 0,
+            seller_claimed: false,
+            owed_pay: 0,
+            owed_lot: terms.supply,
+            terms: terms.clone(),
         };
-        token::Client::new(&env, &lot_token).transfer(
-            &seller,
-            &env.current_contract_address(),
-            &supply,
-        );
-        add_owed(&env, &lot_token, supply);
+        pull(&env, &terms.lot_token, &seller, terms.supply)?;
+        add_i128(&env, &Key::Owed(terms.lot_token.clone()), terms.supply, ttl_target(&env, &a));
         save_auction(&env, id, &a);
         Created {
             id,
             seller,
-            supply,
-            reserve,
+            supply: terms.supply,
+            reserve: terms.reserve,
             commit_end: a.commit_end,
             reveal_end: a.reveal_end,
         }
         .publish(&env);
         Ok(id)
+    }
+
+    /// Lets the listed addresses commit to an auction opened with
+    /// `allowlist`. Seller only, before the commit window ends.
+    pub fn approve(env: Env, id: u64, bidders: Vec<Address>) -> Result<(), Error> {
+        let a = load_auction(&env, id)?;
+        a.seller.require_auth();
+        if !a.terms.allowlist {
+            return Err(Error::NoAllowlist);
+        }
+        if phase_of(&env, &a) != Phase::Commit {
+            return Err(Error::NotCommitPhase);
+        }
+        let ttl = ttl_target(&env, &a);
+        for b in bidders.iter() {
+            let key = Key::Approved(id, b.clone());
+            env.storage().persistent().set(&key, &true);
+            keep(&env, &key, ttl);
+            Approved { id, bidder: b }.publish(&env);
+        }
+        save_auction(&env, id, &a);
+        Ok(())
     }
 
     /// Records a sealed bid and moves its deposit into escrow. The revealed
@@ -377,39 +562,48 @@ impl Tenderbox {
         deposit: i128,
     ) -> Result<(), Error> {
         bidder.require_auth();
-        let a = load_auction(&env, id)?;
+        let mut a = load_auction(&env, id)?;
         if phase_of(&env, &a) != Phase::Commit {
             return Err(Error::NotCommitPhase);
         }
         if bidder == a.seller {
             return Err(Error::SellerBid);
         }
-        let mut bids = load_bids(&env, id);
-        if bids.iter().any(|b| b.bidder == bidder) {
+        if a.terms.allowlist
+            && !env
+                .storage()
+                .persistent()
+                .has(&Key::Approved(id, bidder.clone()))
+        {
+            return Err(Error::NotApproved);
+        }
+        if env
+            .storage()
+            .persistent()
+            .has(&Key::Bid(id, bidder.clone()))
+        {
             return Err(Error::AlreadyBid);
         }
-        if deposit < 1 {
-            return Err(Error::NoDeposit);
+        if deposit < a.deposit_floor {
+            return Err(Error::LowDeposit);
         }
-        if bids.len() >= MAX_BIDS {
-            return Err(Error::TooManyBids);
-        }
-        token::Client::new(&env, &a.pay_token).transfer(
-            &bidder,
-            &env.current_contract_address(),
-            &deposit,
-        );
-        add_owed(&env, &a.pay_token, deposit);
-        bids.push_back(Bid {
-            bidder: bidder.clone(),
+        pull(&env, &a.terms.pay_token, &bidder, deposit)?;
+        add_i128(&env, &Key::Owed(a.terms.pay_token.clone()), deposit, ttl_target(&env, &a));
+        let b = Bid {
             commitment,
             deposit,
+            seq: a.bid_count,
             revealed: false,
             quantity: 0,
             price: 0,
-            filled: 0,
-        });
-        save_bids(&env, id, &bids);
+            claimed: false,
+        };
+        a.bid_count += 1;
+        a.sealed_forfeit += forfeit_of(deposit, a.terms.forfeit_bps);
+        a.owed_pay += deposit;
+        let ttl = ttl_target(&env, &a);
+        save_bid(&env, id, &bidder, &b, ttl);
+        save_auction(&env, id, &a);
         Committed {
             id,
             bidder,
@@ -421,7 +615,7 @@ impl Tenderbox {
 
     /// Discloses a sealed bid. A reveal that does not match the commitment,
     /// or that would cost more than the deposit, is refused and the bid stays
-    /// sealed; a sealed bid never wins and is refunded in full.
+    /// sealed. A revealed bid below the reserve is recorded but cannot win.
     pub fn reveal(
         env: Env,
         id: u64,
@@ -431,20 +625,19 @@ impl Tenderbox {
         salt: BytesN<32>,
     ) -> Result<(), Error> {
         bidder.require_auth();
-        let a = load_auction(&env, id)?;
+        let mut a = load_auction(&env, id)?;
         if phase_of(&env, &a) != Phase::Reveal {
             return Err(Error::NotRevealPhase);
         }
-        let mut bids = load_bids(&env, id);
-        let idx = bids
-            .iter()
-            .position(|b| b.bidder == bidder)
-            .ok_or(Error::NoBid)? as u32;
-        let mut b = bids.get_unchecked(idx);
+        let mut b: Bid = env
+            .storage()
+            .persistent()
+            .get(&Key::Bid(id, bidder.clone()))
+            .ok_or(Error::NoBid)?;
         if b.revealed {
             return Err(Error::Revealed);
         }
-        if quantity < 1 || quantity > a.supply {
+        if quantity < a.terms.min_quantity || quantity > a.terms.supply {
             return Err(Error::BadQuantity);
         }
         if price < 1 {
@@ -460,8 +653,25 @@ impl Tenderbox {
         b.revealed = true;
         b.quantity = quantity;
         b.price = price;
-        bids.set(idx, b);
-        save_bids(&env, id, &bids);
+        a.sealed_forfeit -= forfeit_of(b.deposit, a.terms.forfeit_bps);
+        let ttl = ttl_target(&env, &a);
+        if price >= a.terms.reserve {
+            let mut book = load_book(&env, id);
+            insert(
+                &mut book,
+                Entry {
+                    bidder: bidder.clone(),
+                    seq: b.seq,
+                    quantity,
+                    price,
+                    filled: 0,
+                },
+                a.terms.supply,
+            );
+            save_book(&env, id, &book, ttl);
+        }
+        save_bid(&env, id, &bidder, &b, ttl);
+        save_auction(&env, id, &a);
         Revealed {
             id,
             bidder,
@@ -472,10 +682,9 @@ impl Tenderbox {
         Ok(())
     }
 
-    /// Closes an auction after its reveal window. Anyone may call it. Every
-    /// deposit and the escrowed lot become credits: the seller is credited
-    /// the proceeds and any unsold units, each winner its units and the rest
-    /// of its deposit, and every other bidder its whole deposit.
+    /// Closes an auction after its reveal window. Anyone may call it. It
+    /// reads and writes only the auction and its book. Forfeits of sealed
+    /// bids are locked for good.
     pub fn settle(env: Env, id: u64) -> Result<(), Error> {
         let mut a = load_auction(&env, id)?;
         if a.settled {
@@ -484,55 +693,133 @@ impl Tenderbox {
         if phase_of(&env, &a) != Phase::Ended {
             return Err(Error::NotEnded);
         }
-        let mut bids = load_bids(&env, id);
-        let (sold, price) = clear(&env, &mut bids, a.supply, a.reserve);
+        let mut book = load_book(&env, id);
+        let (sold, price) = clear(&mut book, a.terms.supply, a.terms.reserve);
         a.settled = true;
         a.sold = sold;
         a.price = price;
-
-        add_credit(&env, &a.seller, &a.pay_token, sold * price);
-        add_credit(&env, &a.seller, &a.lot_token, a.supply - sold);
-        for b in bids.iter() {
-            add_credit(&env, &b.bidder, &a.lot_token, b.filled);
-            add_credit(&env, &b.bidder, &a.pay_token, b.deposit - b.filled * price);
+        a.owed_pay -= a.sealed_forfeit;
+        let pay = a.terms.pay_token.clone();
+        let ttl = ttl_target(&env, &a);
+        add_i128(&env, &Key::Owed(pay.clone()), -a.sealed_forfeit, ttl);
+        add_i128(&env, &Key::Locked(pay), a.sealed_forfeit, ttl);
+        if !book.is_empty() {
+            save_book(&env, id, &book, ttl);
         }
-        save_bids(&env, id, &bids);
         save_auction(&env, id, &a);
-        Cleared { id, sold, price }.publish(&env);
+        Cleared {
+            id,
+            sold,
+            price,
+            forfeited: a.sealed_forfeit,
+        }
+        .publish(&env);
         Ok(())
     }
 
-    /// Pays `owner` all of its credit in `token` and returns the amount.
-    pub fn withdraw(env: Env, owner: Address, token: Address) -> i128 {
-        owner.require_auth();
-        let key = Key::Credit(owner.clone(), token.clone());
-        let amount = get_i128(&env, &key);
-        if amount == 0 {
-            return 0;
+    /// Pays a bidder after settlement: the units it won, plus its deposit
+    /// minus what it pays for them, minus the forfeit if it never revealed.
+    /// Returns (lot paid, payment tokens paid). If a transfer fails, for
+    /// example because the bidder is not authorized to hold the lot token,
+    /// nothing changes and the bidder can claim again later.
+    pub fn claim(env: Env, id: u64, bidder: Address) -> Result<(i128, i128), Error> {
+        bidder.require_auth();
+        let mut a = load_auction(&env, id)?;
+        if !a.settled {
+            return Err(Error::NotSettled);
         }
-        set_i128(&env, &key, 0);
-        add_owed(&env, &token, -amount);
-        token::Client::new(&env, &token).transfer(
-            &env.current_contract_address(),
-            &owner,
-            &amount,
-        );
-        Withdrawn {
-            owner,
-            token,
-            amount,
+        let key = Key::Bid(id, bidder.clone());
+        let mut b: Bid = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NoBid)?;
+        if b.claimed {
+            return Err(Error::Claimed);
+        }
+        let mut filled = 0;
+        if b.revealed {
+            for e in load_book(&env, id).iter() {
+                if e.bidder == bidder {
+                    filled = e.filled;
+                    break;
+                }
+            }
+        }
+        let mut refund = b.deposit - filled * a.price;
+        if !b.revealed {
+            refund -= forfeit_of(b.deposit, a.terms.forfeit_bps);
+        }
+        if refund > a.owed_pay || filled > a.owed_lot {
+            panic!("auction account short");
+        }
+        a.owed_pay -= refund;
+        a.owed_lot -= filled;
+        b.claimed = true;
+        let ttl = ttl_target(&env, &a);
+        save_bid(&env, id, &bidder, &b, ttl);
+        save_auction(&env, id, &a);
+        push(&env, &a.terms.lot_token, &bidder, filled, ttl);
+        push(&env, &a.terms.pay_token, &bidder, refund, ttl);
+        Claimed {
+            id,
+            owner: bidder,
+            lot: filled,
+            pay: refund,
         }
         .publish(&env);
-        amount
+        Ok((filled, refund))
+    }
+
+    /// Pays the seller after settlement: the proceeds and any unsold units.
+    /// Returns (lot paid, payment tokens paid).
+    pub fn claim_seller(env: Env, id: u64) -> Result<(i128, i128), Error> {
+        let mut a = load_auction(&env, id)?;
+        a.seller.require_auth();
+        if !a.settled {
+            return Err(Error::NotSettled);
+        }
+        if a.seller_claimed {
+            return Err(Error::Claimed);
+        }
+        let proceeds = a.sold * a.price;
+        let unsold = a.terms.supply - a.sold;
+        if proceeds > a.owed_pay || unsold > a.owed_lot {
+            panic!("auction account short");
+        }
+        a.owed_pay -= proceeds;
+        a.owed_lot -= unsold;
+        a.seller_claimed = true;
+        save_auction(&env, id, &a);
+        let ttl = ttl_target(&env, &a);
+        push(&env, &a.terms.lot_token, &a.seller, unsold, ttl);
+        push(&env, &a.terms.pay_token, &a.seller, proceeds, ttl);
+        Claimed {
+            id,
+            owner: a.seller.clone(),
+            lot: unsold,
+            pay: proceeds,
+        }
+        .publish(&env);
+        Ok((unsold, proceeds))
     }
 
     pub fn auction(env: Env, id: u64) -> Result<Auction, Error> {
         load_auction(&env, id)
     }
 
-    pub fn bids(env: Env, id: u64) -> Result<Vec<Bid>, Error> {
+    pub fn bid(env: Env, id: u64, bidder: Address) -> Result<Bid, Error> {
         load_auction(&env, id)?;
-        Ok(load_bids(&env, id))
+        env.storage()
+            .persistent()
+            .get(&Key::Bid(id, bidder))
+            .ok_or(Error::NoBid)
+    }
+
+    /// The revealed bids that can still win or set the price, best first.
+    pub fn book(env: Env, id: u64) -> Result<Vec<Entry>, Error> {
+        load_auction(&env, id)?;
+        Ok(load_book(&env, id))
     }
 
     pub fn phase(env: Env, id: u64) -> Result<Phase, Error> {
@@ -540,23 +827,28 @@ impl Tenderbox {
         Ok(phase_of(&env, &a))
     }
 
+    pub fn approved(env: Env, id: u64, bidder: Address) -> bool {
+        env.storage().persistent().has(&Key::Approved(id, bidder))
+    }
+
     /// Number of auctions created so far.
     pub fn count(env: Env) -> u64 {
         env.storage().instance().get(&Key::Count).unwrap_or(0)
     }
 
-    pub fn credit(env: Env, owner: Address, token: Address) -> i128 {
-        get_i128(&env, &Key::Credit(owner, token))
-    }
-
-    /// Total the contract owes in `token`: escrow on open auctions plus
-    /// unclaimed credits. Equals the contract's balance of `token`.
+    /// Total the contract owes in `token` across all auctions.
     pub fn owed(env: Env, token: Address) -> i128 {
         get_i128(&env, &Key::Owed(token))
     }
 
+    /// Forfeits locked in the contract in `token`.
+    pub fn locked(env: Env, token: Address) -> i128 {
+        get_i128(&env, &Key::Locked(token))
+    }
+
     /// Computes a commitment. Calling this through an RPC shows your bid to
-    /// that RPC; compute it locally instead (see scripts/commitment.sh).
+    /// that RPC; compute it locally instead (scripts/commitment.sh or the web
+    /// page).
     pub fn commitment(
         env: Env,
         id: u64,
@@ -573,3 +865,5 @@ impl Tenderbox {
 mod test;
 #[cfg(test)]
 mod model_test;
+#[cfg(test)]
+mod auth_test;

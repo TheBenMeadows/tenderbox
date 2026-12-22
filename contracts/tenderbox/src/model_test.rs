@@ -1,43 +1,49 @@
 //! Model-based test. Random sequences of calls run against the contract and
-//! against a small independent model of the auction rules. The model clears an
-//! auction unit by unit (every bid split into single units, sorted, the top
-//! `supply` units win, the next unit sets the price), which is a different
-//! method from the contract's bid-by-bid allocation. After every step the test
-//! checks that both agree on every refusal, credit, wallet balance, result,
-//! and that each token's escrow balance equals what the contract owes.
+//! against a small independent model of the auction rules. The model keeps
+//! every revealed bid (no book) and clears an auction unit by unit: every bid
+//! is split into single units, the units are sorted, the top `supply` units
+//! win and the next unit sets the price. The contract instead keeps a bounded
+//! book and clears bid by bid. After every step the test checks that both
+//! agree on every refusal, payout, wallet balance and result, that each
+//! token's escrow balance equals what is owed plus what is locked, and that
+//! no token is created or lost.
 extern crate std;
 
 use crate::test::World;
-use crate::Error;
+use crate::{forfeit_of, Error, Terms, BOOK_MAX};
 use proptest::prelude::*;
-use soroban_sdk::Address;
+use soroban_sdk::{Address, Vec as SVec};
 use std::vec::Vec;
 
-const ACTORS: usize = 4;
+const ACTORS: usize = 5;
 const LOT0: i128 = 1_000;
 const PAY0: i128 = 100_000;
 
 #[derive(Clone, Debug)]
 enum Op {
-    Create { seller: usize, supply: i128, reserve: i128, cw: u32, rw: u32 },
+    Create { seller: usize, supply: i128, reserve: i128, min_q: i128, min_dep: i128, bps: u32, allowlist: bool, cw: u32, rw: u32 },
+    Approve { auction: u64, bidder: usize },
     Commit { auction: u64, bidder: usize, q: i128, p: i128, extra: i128, salt: u8 },
     Reveal { auction: u64, bidder: usize, wrong_salt: bool },
     Advance { n: u32 },
     Settle { auction: u64 },
-    Withdraw { actor: usize, token: usize },
+    Claim { auction: u64, bidder: usize },
+    ClaimSeller { auction: u64 },
 }
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        2 => (0..ACTORS, 1i128..=6, 0i128..=6, 1u32..=4, 1u32..=4)
-            .prop_map(|(seller, supply, reserve, cw, rw)| Op::Create { seller, supply, reserve, cw, rw }),
-        5 => (1u64..=3, 0..ACTORS, 1i128..=7, 1i128..=8, -3i128..=12, any::<u8>())
+        2 => (0..ACTORS, 1i128..=6, 0i128..=4, 1i128..=3, 1i128..=12, prop::sample::select(std::vec![0u32, 2_500, 10_000]), prop::bool::weighted(0.3), 1u32..=4, 1u32..=4)
+            .prop_map(|(seller, supply, reserve, min_q, min_dep, bps, allowlist, cw, rw)| Op::Create { seller, supply, reserve, min_q, min_dep, bps, allowlist, cw, rw }),
+        2 => (1u64..=3, 0..ACTORS).prop_map(|(auction, bidder)| Op::Approve { auction, bidder }),
+        6 => (1u64..=3, 0..ACTORS, 0i128..=7, 1i128..=8, -3i128..=12, any::<u8>())
             .prop_map(|(auction, bidder, q, p, extra, salt)| Op::Commit { auction, bidder, q, p, extra, salt }),
-        4 => (1u64..=3, 0..ACTORS, prop::bool::weighted(0.15))
+        5 => (1u64..=3, 0..ACTORS, prop::bool::weighted(0.15))
             .prop_map(|(auction, bidder, wrong_salt)| Op::Reveal { auction, bidder, wrong_salt }),
         3 => (1u32..=6).prop_map(|n| Op::Advance { n }),
         2 => (1u64..=3).prop_map(|auction| Op::Settle { auction }),
-        3 => (0..ACTORS, 0usize..2).prop_map(|(actor, token)| Op::Withdraw { actor, token }),
+        3 => (1u64..=3, 0..ACTORS).prop_map(|(auction, bidder)| Op::Claim { auction, bidder }),
+        1 => (1u64..=3).prop_map(|auction| Op::ClaimSeller { auction }),
     ]
 }
 
@@ -49,6 +55,8 @@ struct MBid {
     salt: u8,
     deposit: i128,
     revealed: bool,
+    claimed: bool,
+    won: i128,
 }
 
 #[derive(Clone, Debug)]
@@ -56,11 +64,17 @@ struct MAuction {
     seller: usize,
     supply: i128,
     reserve: i128,
+    min_q: i128,
+    floor: i128,
+    bps: u32,
+    allowlist: bool,
+    approved: Vec<usize>,
     commit_end: u32,
     reveal_end: u32,
     settled: bool,
     sold: i128,
     price: i128,
+    seller_claimed: bool,
     bids: Vec<MBid>,
 }
 
@@ -76,9 +90,9 @@ enum MPhase {
 struct Model {
     seq: u32,
     auctions: Vec<MAuction>,
-    credit: [[i128; 2]; ACTORS],
     wallet: [[i128; 2]; ACTORS],
     owed: [i128; 2],
+    locked: [i128; 2],
 }
 
 const LOT: usize = 0;
@@ -105,20 +119,45 @@ impl Model {
         }
     }
 
-    fn create(&mut self, seller: usize, supply: i128, reserve: i128, cw: u32, rw: u32) -> Result<(), Error> {
+    #[allow(clippy::too_many_arguments)]
+    fn create(&mut self, seller: usize, supply: i128, reserve: i128, min_q: i128, min_dep: i128, bps: u32, allowlist: bool, cw: u32, rw: u32) -> Result<(), Error> {
+        if reserve < 1 {
+            return Err(Error::BadReserve);
+        }
+        if min_q > supply {
+            return Err(Error::BadMinQuantity);
+        }
         self.auctions.push(MAuction {
             seller,
             supply,
             reserve,
+            min_q,
+            floor: min_dep.max(reserve * min_q),
+            bps,
+            allowlist,
+            approved: Vec::new(),
             commit_end: self.seq + cw,
             reveal_end: self.seq + cw + rw,
             settled: false,
             sold: 0,
             price: 0,
+            seller_claimed: false,
             bids: Vec::new(),
         });
         self.wallet[seller][LOT] -= supply;
         self.owed[LOT] += supply;
+        Ok(())
+    }
+
+    fn approve(&mut self, id: u64, bidder: usize) -> Result<(), Error> {
+        let i = self.get(id)?;
+        if !self.auctions[i].allowlist {
+            return Err(Error::NoAllowlist);
+        }
+        if self.phase(&self.auctions[i]) != MPhase::Commit {
+            return Err(Error::NotCommitPhase);
+        }
+        self.auctions[i].approved.push(bidder);
         Ok(())
     }
 
@@ -131,13 +170,16 @@ impl Model {
         if a.seller == bidder {
             return Err(Error::SellerBid);
         }
+        if a.allowlist && !a.approved.contains(&bidder) {
+            return Err(Error::NotApproved);
+        }
         if a.bids.iter().any(|b| b.bidder == bidder) {
             return Err(Error::AlreadyBid);
         }
-        if deposit < 1 {
-            return Err(Error::NoDeposit);
+        if deposit < a.floor {
+            return Err(Error::LowDeposit);
         }
-        a.bids.push(MBid { bidder, q, p, salt, deposit, revealed: false });
+        a.bids.push(MBid { bidder, q, p, salt, deposit, revealed: false, claimed: false, won: 0 });
         self.wallet[bidder][PAY] -= deposit;
         self.owed[PAY] += deposit;
         Ok(())
@@ -149,12 +191,12 @@ impl Model {
             return Err(Error::NotRevealPhase);
         }
         let a = &mut self.auctions[i];
-        let supply = a.supply;
+        let (supply, min_q) = (a.supply, a.min_q);
         let b = a.bids.iter_mut().find(|b| b.bidder == bidder).ok_or(Error::NoBid)?;
         if b.revealed {
             return Err(Error::Revealed);
         }
-        if b.q > supply {
+        if b.q < min_q || b.q > supply {
             return Err(Error::BadQuantity);
         }
         if wrong_salt {
@@ -176,46 +218,77 @@ impl Model {
             return Err(Error::NotEnded);
         }
         let a = &mut self.auctions[i];
-        // One entry per unit asked for: (price, bid position, bidder).
-        let mut units: Vec<(i128, usize, usize)> = Vec::new();
+        // One entry per unit asked for: (price, commit position).
+        let mut units: Vec<(i128, usize)> = Vec::new();
         for (pos, b) in a.bids.iter().enumerate() {
             if b.revealed && b.p >= a.reserve {
                 for _ in 0..b.q {
-                    units.push((b.p, pos, b.bidder));
+                    units.push((b.p, pos));
                 }
             }
         }
         units.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
         let k = (a.supply as usize).min(units.len());
-        let price = if units.len() > k { units[k].0 } else { a.reserve };
-        let mut won = [0i128; ACTORS];
+        a.price = if units.len() > k { units[k].0 } else { a.reserve };
         for u in &units[..k] {
-            won[u.2] += 1;
+            a.bids[u.1].won += 1;
         }
         a.settled = true;
         a.sold = k as i128;
-        a.price = price;
-        self.credit[a.seller][PAY] += a.sold * price;
-        self.credit[a.seller][LOT] += a.supply - a.sold;
-        for b in &a.bids {
-            self.credit[b.bidder][LOT] += won[b.bidder];
-            self.credit[b.bidder][PAY] += b.deposit - won[b.bidder] * price;
-        }
+        let forfeits: i128 = a.bids.iter().filter(|b| !b.revealed).map(|b| forfeit_of(b.deposit, a.bps)).sum();
+        self.owed[PAY] -= forfeits;
+        self.locked[PAY] += forfeits;
         Ok(())
     }
 
-    fn withdraw(&mut self, actor: usize, token: usize) -> i128 {
-        let amt = self.credit[actor][token];
-        self.credit[actor][token] = 0;
-        self.wallet[actor][token] += amt;
-        self.owed[token] -= amt;
-        amt
+    fn claim(&mut self, id: u64, bidder: usize) -> Result<(i128, i128), Error> {
+        let i = self.get(id)?;
+        let a = &mut self.auctions[i];
+        if !a.settled {
+            return Err(Error::NotSettled);
+        }
+        let (price, bps) = (a.price, a.bps);
+        let b = a.bids.iter_mut().find(|b| b.bidder == bidder).ok_or(Error::NoBid)?;
+        if b.claimed {
+            return Err(Error::Claimed);
+        }
+        b.claimed = true;
+        let mut pay = b.deposit - b.won * price;
+        if !b.revealed {
+            pay -= forfeit_of(b.deposit, bps);
+        }
+        let lot = b.won;
+        self.pay_out(bidder, lot, pay);
+        Ok((lot, pay))
+    }
+
+    fn claim_seller(&mut self, id: u64) -> Result<(i128, i128), Error> {
+        let i = self.get(id)?;
+        let a = &mut self.auctions[i];
+        if !a.settled {
+            return Err(Error::NotSettled);
+        }
+        if a.seller_claimed {
+            return Err(Error::Claimed);
+        }
+        a.seller_claimed = true;
+        let (seller, lot, pay) = (a.seller, a.supply - a.sold, a.sold * a.price);
+        self.pay_out(seller, lot, pay);
+        Ok((lot, pay))
+    }
+
+    fn pay_out(&mut self, who: usize, lot: i128, pay: i128) {
+        self.wallet[who][LOT] += lot;
+        self.wallet[who][PAY] += pay;
+        self.owed[LOT] -= lot;
+        self.owed[PAY] -= pay;
     }
 }
 
-fn unwrap<T, E1, E2: std::fmt::Debug>(r: Result<Result<T, E1>, Result<Error, E2>>) -> Result<(), Error> {
+fn unwrap<T, E1, E2: std::fmt::Debug>(r: Result<Result<T, E1>, Result<Error, E2>>) -> Result<T, Error> {
     match r {
-        Ok(_) => Ok(()),
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(_)) => panic!("conversion error"),
         Err(Ok(e)) => Err(e),
         Err(Err(e)) => panic!("host error: {:?}", e),
     }
@@ -231,9 +304,25 @@ fn run(ops: Vec<Op>) {
     }
     for (step, op) in ops.iter().enumerate() {
         match op.clone() {
-            Op::Create { seller, supply, reserve, cw, rw } => {
-                let got = unwrap(w.tb.try_create(&actors[seller], &w.lot, &w.pay, &supply, &reserve, &cw, &rw));
-                assert_eq!(got, m.create(seller, supply, reserve, cw, rw), "step {step}: {op:?}");
+            Op::Create { seller, supply, reserve, min_q, min_dep, bps, allowlist, cw, rw } => {
+                let t = Terms {
+                    lot_token: w.lot.clone(),
+                    pay_token: w.pay.clone(),
+                    supply,
+                    reserve,
+                    min_quantity: min_q,
+                    min_deposit: min_dep,
+                    forfeit_bps: bps,
+                    allowlist,
+                    commit_ledgers: cw,
+                    reveal_ledgers: rw,
+                };
+                let got = unwrap(w.tb.try_create(&actors[seller], &t)).map(|_| ());
+                assert_eq!(got, m.create(seller, supply, reserve, min_q, min_dep, bps, allowlist, cw, rw), "step {step}: {op:?}");
+            }
+            Op::Approve { auction, bidder } => {
+                let got = unwrap(w.tb.try_approve(&auction, &SVec::from_array(&w.env, [actors[bidder].clone()])));
+                assert_eq!(got, m.approve(auction, bidder), "step {step}: {op:?}");
             }
             Op::Commit { auction, bidder, q, p, extra, salt } => {
                 let deposit = q * p + extra;
@@ -261,9 +350,13 @@ fn run(ops: Vec<Op>) {
                 let got = unwrap(w.tb.try_settle(&auction));
                 assert_eq!(got, m.settle(auction), "step {step}: {op:?}");
             }
-            Op::Withdraw { actor, token } => {
-                let got = w.tb.withdraw(&actors[actor], &tokens[token]);
-                assert_eq!(got, m.withdraw(actor, token), "step {step}: {op:?}");
+            Op::Claim { auction, bidder } => {
+                let got = unwrap(w.tb.try_claim(&auction, &actors[bidder]));
+                assert_eq!(got, m.claim(auction, bidder), "step {step}: {op:?}");
+            }
+            Op::ClaimSeller { auction } => {
+                let got = unwrap(w.tb.try_claim_seller(&auction));
+                assert_eq!(got, m.claim_seller(auction), "step {step}: {op:?}");
             }
         }
         check(&w, &m, &actors, &tokens, step);
@@ -273,25 +366,35 @@ fn run(ops: Vec<Op>) {
 fn check(w: &World, m: &Model, actors: &[Address], tokens: &[Address; 2], step: usize) {
     let me = w.tb.address.clone();
     for t in 0..2 {
-        // Conservation: escrow balance equals what is owed, in both views.
-        assert_eq!(w.bal(&tokens[t], &me), w.tb.owed(&tokens[t]), "step {step}: balance vs owed");
+        let held = w.bal(&tokens[t], &me);
+        assert_eq!(held, w.tb.owed(&tokens[t]) + w.tb.locked(&tokens[t]), "step {step}: balance vs owed + locked");
         assert_eq!(w.tb.owed(&tokens[t]), m.owed[t], "step {step}: owed vs model");
+        assert_eq!(w.tb.locked(&tokens[t]), m.locked[t], "step {step}: locked vs model");
         let total0 = if t == LOT { LOT0 } else { PAY0 } * ACTORS as i128;
         let wallets: i128 = (0..ACTORS).map(|a| w.bal(&tokens[t], &actors[a])).sum();
-        assert_eq!(wallets + w.bal(&tokens[t], &me), total0, "step {step}: tokens created or lost");
+        assert_eq!(wallets + held, total0, "step {step}: tokens created or lost");
         for a in 0..ACTORS {
-            assert_eq!(w.tb.credit(&actors[a], &tokens[t]), m.credit[a][t], "step {step}: credit {a}/{t}");
             assert_eq!(w.bal(&tokens[t], &actors[a]), m.wallet[a][t], "step {step}: wallet {a}/{t}");
         }
     }
     assert_eq!(w.tb.count() as usize, m.auctions.len());
+    let mut owed_pay = 0;
+    let mut owed_lot = 0;
     for (i, ma) in m.auctions.iter().enumerate() {
-        let a = w.tb.auction(&(i as u64 + 1));
+        let id = i as u64 + 1;
+        let a = w.tb.auction(&id);
         assert_eq!(a.settled, ma.settled, "step {step}: settled {i}");
+        assert!(w.tb.book(&id).len() <= BOOK_MAX);
         if ma.settled {
             assert_eq!((a.sold, a.price), (ma.sold, ma.price), "step {step}: result {i}");
         }
+        assert!(a.owed_pay >= 0 && a.owed_lot >= 0, "step {step}: auction {i} owes a negative amount");
+        owed_pay += a.owed_pay;
+        owed_lot += a.owed_lot;
     }
+    // The per-auction accounts add up to the per-token totals.
+    assert_eq!(owed_pay, m.owed[PAY], "step {step}: per-auction pay accounts");
+    assert_eq!(owed_lot, m.owed[LOT], "step {step}: per-auction lot accounts");
 }
 
 /// Number of random sequences; set TB_CASES for a longer run.
@@ -302,7 +405,7 @@ fn cases() -> u32 {
 proptest! {
     #![proptest_config(ProptestConfig { cases: cases(), ..ProptestConfig::default() })]
     #[test]
-    fn contract_matches_model(ops in prop::collection::vec(op(), 1..36)) {
+    fn contract_matches_model(ops in prop::collection::vec(op(), 1..40)) {
         run(ops);
     }
 }
@@ -315,11 +418,11 @@ proptest! {
     #[test]
     fn single_unit_winner_pays_second_price(
         bids in prop::collection::vec(1i128..=50, 1..=6),
-        reserve in 0i128..=30,
+        reserve in 1i128..=30,
     ) {
         let w = World::new();
         let seller = w.actor(1, 0);
-        let id = w.tb.create(&seller, &w.lot, &w.pay, &1, &reserve, &1, &1);
+        let id = w.tb.create(&seller, &w.terms(1, reserve, 1, 1));
         let who: Vec<Address> = bids.iter().map(|_| w.actor(0, 100)).collect();
         for (i, p) in bids.iter().enumerate() {
             w.bid(id, &who[i], 1, *p, 60, i as u8);
@@ -334,16 +437,15 @@ proptest! {
         let valid: Vec<(usize, i128)> = bids.iter().cloned().enumerate().filter(|(_, p)| *p >= reserve).collect();
         if valid.is_empty() {
             prop_assert_eq!(a.sold, 0);
-            prop_assert_eq!(w.tb.credit(&seller, &w.lot), 1);
+            prop_assert_eq!(w.tb.claim_seller(&id), (1, 0));
         } else {
             let top = valid.iter().map(|v| v.1).max().unwrap();
             let winner = valid.iter().find(|v| v.1 == top).unwrap().0;
             let second = valid.iter().filter(|v| v.0 != winner).map(|v| v.1).max().unwrap_or(reserve).max(reserve);
             prop_assert_eq!(a.sold, 1);
             prop_assert_eq!(a.price, second);
-            prop_assert_eq!(w.tb.credit(&who[winner], &w.lot), 1);
-            prop_assert_eq!(w.tb.credit(&who[winner], &w.pay), 60 - second);
-            prop_assert_eq!(w.tb.credit(&seller, &w.pay), second);
+            prop_assert_eq!(w.tb.claim(&id, &who[winner]), (1, 60 - second));
+            prop_assert_eq!(w.tb.claim_seller(&id), (0, second));
         }
     }
 }

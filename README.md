@@ -1,66 +1,100 @@
 # Tenderbox
 
-Tenderbox is a Soroban contract for sealed-bid, uniform-price auctions of any Stellar token. A seller escrows a number of units of a token, for example shares of a tokenized fund, a bond token or a fixed allocation of a new asset, and names the token buyers pay in. Bidders send a hidden bid (how many units, and the most they will pay per unit) with a deposit. Once bids are revealed, units go to the highest prices first, and every winner pays the same price per unit: the highest price that lost a unit, or the seller's reserve if no unit above the reserve went unsold.
+Tenderbox is a Soroban contract and a small web page for selling a tokenized asset to a set of approved buyers in a sealed-bid, single-price auction, the way US Treasury bills are auctioned. The issuer escrows the units for sale and names the payment token. Approved buyers send a hidden bid (how many units, and the most they will pay per unit) with a deposit. Once bids are revealed, units go to the highest prices first, and every winner pays the same price per unit: the highest price that lost a unit, or the issuer's reserve if no unit above the reserve went unsold.
 
-With one unit for sale this is the classic second-price (Vickrey) auction: the highest bidder wins and pays the second-highest bid. With many units and one unit per bidder it is the (N+1)th-price auction. In both cases bidding what the units are really worth to you is the best strategy, because your own bid decides whether you win, not what you pay.
+With one unit for sale this is the classic second-price (Vickrey) auction. With many units and one unit per buyer it is the (N+1)th-price auction. In both cases bidding what the units are really worth to you is the best strategy among honest bidders, because your own bid decides whether you win, not what you pay.
 
 Author: Benjamin Meadows. License: MIT.
 
 ## Who it is for
 
-- Issuers of tokenized assets on Stellar who want price discovery for a primary sale or a new tranche, the way US Treasury bills are sold: sealed bids, one clearing price for everyone.
-- Projects selling a fixed token allocation that want a fair price without a first-come race or a fixed price set by guesswork.
-- Developers who need an auction primitive they can call from their own contracts or scripts: Tenderbox works with any SEP-41 token on either side, including Stellar Asset Contracts for classic assets and native XLM.
+The user it is built for is an issuer of a regulated tokenized asset on Stellar (a fund share, a bond, a bill) running a primary sale or a new tranche to its approved investors. That issuer usually sets AUTH_REQUIRED on the asset, so only accounts it has authorized can hold it, and needs the auction to admit only those investors. Tenderbox covers that case: the seller can turn on an allowlist, and the testnet demo runs on an AUTH_REQUIRED asset.
+
+It also works as a plain auction primitive for any Stellar Asset Contract token, for example a fixed allocation of a new asset sold at one fair price instead of first come, first served.
 
 ## How it works
 
-1. `create`: the seller names the lot token, the payment token, the number of units, a reserve price per unit, and the length of the commit and reveal windows in ledgers. The units move into the contract.
-2. `commit`: during the commit window a bidder sends the SHA-256 commitment of (auction id, bidder address, quantity, price, salt) and a deposit in the payment token. Nobody, the seller included, can read the bid. The deposit must cover quantity times price, so a bidder who wants to hide the size of the bid deposits more than it costs.
-3. `reveal`: during the reveal window the bidder sends quantity, price and salt. The contract checks them against the commitment and the deposit. A bid that is never revealed cannot win, and its deposit is refunded in full.
-4. `settle`: after the reveal window anyone can settle. Valid bids (revealed, at or above the reserve) are ranked by price, earlier bid first on a tie, and filled in that order until the units run out. The last bid filled may be filled in part. Every winner pays the clearing price.
-5. `withdraw`: settlement only records credits. Each party pulls its own: the seller its proceeds and any unsold units, each winner its units and the rest of its deposit, each losing bidder its whole deposit.
+1. `create(seller, terms)`: the seller names the lot token, the payment token, the units for sale, a reserve price (at least 1), the smallest quantity a bid may ask for, the smallest deposit, the share of a deposit that is forfeited if the bid is never revealed, whether only approved addresses may bid, and the lengths of the commit and reveal windows in ledgers. The units move into the contract.
+2. `approve(id, bidders)`: with the allowlist on, the seller approves buyers during the commit window.
+3. `commit(id, bidder, commitment, deposit)`: during the commit window a bidder sends the SHA-256 commitment of (auction id, bidder address, quantity, price, salt) and a deposit in the payment token. Nobody, the seller included, can read the bid. The deposit must cover quantity times price, so a bidder who wants to hide the size of the bid deposits more than it costs.
+4. `reveal(id, bidder, quantity, price, salt)`: during the reveal window the bidder discloses the bid. The contract checks it against the commitment and the deposit.
+5. `settle(id)`: after the reveal window anyone can settle. Revealed bids at or above the reserve are ranked by price, the earlier commit first on a tie, and filled in that order until the units run out; the last bid filled may be filled in part. Every winner pays the clearing price.
+6. `claim(id, bidder)` and `claim_seller(id)`: settlement pays nobody. Each bidder pulls its units and the rest of its deposit; the seller pulls the proceeds and any unsold units.
 
-Design choices:
+## What the contract enforces
 
-- Pull payments. No call ever pays an address other than the caller. On Stellar a payment to an account without a trustline fails, so paying everyone inside `settle` would let one account block the whole auction.
-- Conservation. For each token, the contract's balance always equals `owed(token)`: units and deposits in escrow on open auctions plus credits not yet withdrawn. The tests check this after every step.
-- The commitment includes the bidder's address, so copying another bidder's commitment does not let you reveal it.
-- At most 32 bids per auction, so settlement fits in one transaction.
-- Windows are measured in ledger sequence numbers.
+- **No bid cap, bounded work.** Commits are stored one per bidder, so any number of buyers can bid. Revealed bids enter a book sorted by price, and a bid leaves the book as soon as the bids above it hold more units than are for sale, because it can then neither win a unit nor set the price. `create` requires `supply <= 99 * min_quantity`, which keeps the book at 100 bids or fewer. `settle` reads and writes only the auction and its book, and each claim reads only its own bid and the book. Measured in the test suite with 300 bidders on one auction (`many_bidders_keep_the_book_bounded`): the book peaked at 100 bids, the most expensive reveal used 3.4 million CPU instructions and settlement used 4.9 million instructions and 2.8 MB, against a per-transaction limit of 100 million instructions.
+- **Dust bids do not block anyone.** Every deposit must be at least `max(min_deposit, reserve * min_quantity)`, the cost of the smallest valid bid, and since there is no cap, cheap bids cannot fill up an auction.
+- **Not revealing costs something.** A bid that is never revealed cannot win and forfeits `forfeit_bps` of its deposit (the demo uses 50 percent). Forfeits are locked in the contract for good and shown by `locked(token)`. They go to nobody: if they went to the seller, a seller could shill-bid and recover the forfeits, and if they went to the other bidders, a seller could collect them through its own revealed shill bids.
+- **Allowlist.** With `allowlist` on, only addresses the seller approved can commit.
+- **Pull payments.** No call pays an address other than the caller. On Stellar a payment to an account that is not authorized for an asset, or has no trustline, fails, and if `settle` paid everyone, one such account would block the whole auction. A claim whose transfer fails changes nothing and can be retried once the account is authorized.
+- **Per-auction accounting.** Each auction tracks what it still owes in each token (`owed_pay`, `owed_lot`), and no claim can take more than its own auction holds. For each token the contract's balance equals `owed(token) + locked(token)`; the tests check this after every step.
+- **Storage stays live.** Every state-changing call extends the entries it touches, and the contract instance, to at least the end of the auction's windows plus a 7-day claim period (120,960 ledgers at 5 seconds). A claim made later still works because Soroban restores archived entries when a transaction uses them, for a fee.
+- **Copied commitments are useless.** The commitment includes the bidder's address.
 
-The contract is one file, `contracts/tenderbox/src/lib.rs`, with no dependencies beyond `soroban-sdk`.
+## What is not prevented
+
+- A seller can still bid through other accounts it controls and reveal those bids. The forfeit only removes the free option of committing many bids and revealing only the useful ones. A revealed shill bid that loses raises the price for the winners; one that wins makes the seller buy back its own units. The allowlist does not help here, since the seller writes it.
+- A bidder who wants several units can sometimes lower the clearing price by asking for fewer, as in any uniform-price auction. Truthful bidding is the best strategy only when each bidder wants one unit.
+- The deposit is public, so it shows an upper bound on quantity times price. There is no zero-knowledge privacy.
+
+## Token assumptions
+
+Tenderbox is written for Stellar Asset Contracts (classic assets and native XLM) and for SEP-41 tokens that behave like them:
+
+- A transfer moves exactly the amount asked. `create` and `commit` check the contract's balance before and after and refuse a token that delivers a different amount (`TokenMismatch`), so fee-on-transfer tokens cannot be used. Rebasing tokens, whose balances change without transfers, are not supported and are not detected.
+- The issuer of an asset with clawback enabled can claw back from the contract, and the issuer of a revocable asset can deauthorize the contract. Either one leaves the contract short in that token, and the last claims in that token fail. Per-auction accounting stops one auction from paying out another auction's escrow, but the tokens sit in one balance per token, so a clawback by an issuer reduces what every auction in that token can pay. Auctions in other tokens are not affected. Before bidding, check the lot and payment assets' flags; the demo asset has AUTH_REQUIRED but not clawback.
+- With AUTH_REQUIRED, the issuer must authorize the Tenderbox contract to hold the asset (`set_authorized` on the asset contract) and authorize each buyer's trustline. The demo does both.
+
+## How this differs from other Soroban auctions
+
+Sealed-bid auctions on Soroban are common, so to be precise about what this one adds: Tenderbox sells many units in one auction at one clearing price with partial fills, rather than a single item; it accepts any number of bidders while keeping settlement bounded; it has a seller allowlist and runs on an AUTH_REQUIRED asset for the regulated case; it makes not revealing cost a locked forfeit; and its rules are tested against an independent model and a mutation check, including authorization. This section compares against designs, not against named projects.
 
 ## How to run
 
-Requirements: Rust 1.91 or later with the `wasm32v1-none` target, Stellar CLI 30.0.1 (soroban-sdk 30 contracts must be built with `stellar contract build`), plus `bash`, `curl` and `xxd`. Install steps for the CLI are at https://developers.stellar.org/docs/build/smart-contracts/getting-started/setup
+The clone URL below is a placeholder until the repository is published:
 
 ```
-rustup target add wasm32v1-none
-cargo install --locked stellar-cli --version 30.0.1    # or a release binary from https://github.com/stellar/stellar-cli/releases/tag/v30.0.1
-```
-
-Clone, test and build:
-
-```
-git clone <this repository> tenderbox
+git clone https://github.com/TheBenMeadows/tenderbox    # PLACEHOLDER: replace with the published URL
 cd tenderbox
+```
+
+Prerequisites:
+
+- Rust 1.91 or later with the `wasm32v1-none` target: `rustup target add wasm32v1-none`
+- Stellar CLI 30.0.1. Contracts on soroban-sdk 30 must be built with `stellar contract build` from CLI 30 or later. Fastest is the release binary, for example on Linux x86-64:
+
+  ```
+  curl -fsSL -o /tmp/stellar-cli.tar.gz https://github.com/stellar/stellar-cli/releases/download/v30.0.1/stellar-cli-30.0.1-x86_64-unknown-linux-gnu.tar.gz
+  mkdir -p ~/.local/bin && tar xzf /tmp/stellar-cli.tar.gz -C ~/.local/bin && export PATH=$HOME/.local/bin:$PATH
+  ```
+
+  On macOS (Apple silicon) use `stellar-cli-30.0.1-aarch64-apple-darwin.tar.gz` from the same release, or `brew install stellar-cli`. Building from source (`cargo install --locked stellar-cli --version 30.0.1`) also works but takes many minutes.
+- `bash`, `curl`, `sed`, `od`, and `sha256sum` (Linux) or `shasum` (macOS)
+- `python3`, only for the mutation check
+- Node.js 22 or later, only for the web page's headless test
+
+Test and build (the first `cargo test` compiles about 250 crates and took about 10 minutes on a busy 12-core Linux machine; later runs take a minute or two):
+
+```
 cargo test
 stellar contract build
 ```
 
-Run one full auction on testnet (the one command that starts the demo):
+Run one full auction on testnet, the one command that starts the demo:
 
 ```
 scripts/testnet-demo.sh
 ```
 
-No environment variables are required. The script creates four throwaway identities funded by friendbot (seller, alice, bob, carol) and stores their keys outside the repository in `~/.config/tenderbox-demo` (set `TENDERBOX_CONFIG_DIR` to change it). It issues a test asset TBOND from the seller, deploys a fresh copy of the contract, and runs an auction for 10 TBOND paid in testnet XLM:
+No environment variables are required. The script needs friendbot and `https://soroban-testnet.stellar.org`. It creates six throwaway identities funded by friendbot (deployer, seller, alice, bob, carol, dave) and stores their keys outside the repository in `~/.config/tenderbox-demo` (set `TENDERBOX_CONFIG_DIR` to change it; a second run reuses them). The seller issues TBILL with AUTH_REQUIRED and authorizes alice, bob and carol to hold it, deploys a fresh copy of the contract, authorizes it to hold TBILL, and opens an auction for 10 TBILL paid in testnet XLM, with an allowlist of alice, bob and carol and a 50 percent forfeit:
 
-- alice bids 6 TBOND at 3 XLM each and reveals,
-- bob bids 6 TBOND at 2 XLM each and reveals,
-- carol bids 2 TBOND at 5 XLM each and never reveals.
+- dave, who is not approved, tries to commit and must be refused,
+- alice bids 6 TBILL at 3 XLM each and reveals,
+- bob bids 6 TBILL at 2 XLM each and reveals,
+- carol bids 2 TBILL at 5 XLM each with a 10 XLM deposit and never reveals.
 
-Expected result: alice gets 6 TBOND, bob gets 4, both pay 2 XLM per TBOND (bob's price is the highest price that lost a unit), the seller receives 20 XLM, carol gets her whole deposit back, and the contract ends owing and holding nothing. The script waits for the windows to pass, which takes a few minutes, prints every transaction with a stellar.expert link, and ends with `RESULT: OK` only if the on-chain result matches. Optional: `COMMIT_LEDGERS` and `REVEAL_LEDGERS` set the window lengths (defaults 24 and 16).
+Expected result: alice gets 6 TBILL and 13 of her 25 XLM back, bob gets 4 TBILL and 4 of his 12 XLM back (both pay 2 XLM per TBILL, bob's price, the highest that lost a unit), carol gets 5 of her 10 XLM back, the seller gets 20 XLM, and 5 XLM stays locked. The script checks each of these amounts against the on-chain return values and balances, prints every transaction with a stellar.expert link, and prints `RESULT: OK` only if all of them match; otherwise it exits non-zero. It takes about five minutes, mostly waiting for the windows. Testnet resource fees are high at the moment: in our runs the Wasm upload cost about 7,700 testnet XLM and opening the auction about 1,150, against the 10,000 that friendbot gives each account, so a separate `deployer` identity pays for the upload. Optional: `COMMIT_LEDGERS` and `REVEAL_LEDGERS` set the window lengths (defaults 30 and 16).
 
 To compute a commitment for your own bid without sending it to anyone:
 
@@ -68,59 +102,59 @@ To compute a commitment for your own bid without sending it to anyone:
 scripts/commitment.sh <auction id> <your address> <quantity> <price> <64 hex characters of salt>
 ```
 
-The contract also has a `commitment` view, but calling it through an RPC shows your bid to that RPC.
+## Web page
+
+`web/index.html` is a static page with no build step. It loads the Stellar JS SDK 17.4.0 and the Varial (formerly Freighter) wallet SDK 7.0.0 from pinned CDN URLs, and lets a buyer view an auction, commit, reveal, settle and claim on testnet. The commitment and the salt are made in the browser; the page saves them to a bid file the buyer must keep for the reveal.
+
+Open it locally (a wallet extension does not talk to `file://` pages, so serve the folder):
+
+```
+python3 -m http.server 8000 --directory web
+```
+
+Then open http://localhost:8000/?contract=CONTRACT_ID with the Varial or Freighter extension installed and set to Testnet, and the account funded on testnet. Without `?contract=`, the page uses the contract from the run below.
+
+Headless check of the page's code (the same `web/tenderbox.js` module the page uses):
+
+```
+cd web && npm ci && node test.mjs CONTRACT_ID
+```
+
+It checks the browser commitment function against the fixed vector, then runs read-only calls (`count`, `auction`, `book`, `phase`) against the testnet contract and compares the contract's own `commitment` view with the local function on random inputs, which also checks how the page encodes each argument type.
+
+```
+cd web && node test-write.mjs CONTRACT_ID
+```
+
+This runs the page's write path on testnet with a local key in place of the wallet: it funds two throwaway accounts, opens a small auction, and uses the page's own `commitment`, `send` and `read` functions to commit, reveal, settle and claim, checking the payouts. It takes about three minutes.
+
+Not tested headlessly: the wallet extension itself (connecting, and Varial's `signTransaction` prompt), the page's buttons and forms in a real browser, and the bid-file download and upload.
 
 ## Tests
 
-`cargo test` runs:
+`cargo test` runs 21 tests:
 
-- Unit tests (`src/test.rs`) for single-unit second price, a multi-unit auction with a partial fill, an exact fill priced at the highest losing bid, an undersubscribed auction priced at the reserve with unsold units returned, unrevealed bids, ties, a copied commitment, the 32-bid limit, every refusal, and a fixed commitment vector shared with `scripts/commitment.sh` so the shell helper and the contract agree.
-- A model-based property test (`src/model_test.rs`, proptest, random sequences of up to 35 calls by four actors across several auctions). It runs every call against the contract and against an independent model that clears auctions unit by unit, a different method from the contract's. After every step it checks that both agree on every refusal, every credit, every wallet balance and every result, that each token's escrow balance equals what the contract owes, and that no token is created or lost.
+- Unit tests (`src/test.rs`): single-unit second price; a multi-unit auction with a partial fill; an exact fill priced at the highest losing bid; an undersubscribed auction priced at the reserve with unsold units returned; a sealed bid that forfeits 25 percent while the seller gets none of it; ties, including a tie on a partially filled bid revealed in reverse order; every refusal (reserve 0, quantity 0, quantity below the minimum, low deposit, windows, claims before settlement and twice, and others); the overflow path in quantity times price; the allowlist; a copied commitment; a claim whose transfer fails because the bidder is deauthorized, which keeps the payout until the bidder is authorized again; a fee-taking token being refused; events; storage lifetimes through the windows and the claim period; 300 bidders on one auction with the bounded book compared with clearing over every bid; and `scripts/commitment.sh` run on four inputs and compared with the contract.
+- Authorization tests (`src/auth_test.rs`): each entry point is called with recorded authorization and the test checks which address authorized which function; then it is called with only a different address's authorization mocked and must fail, and with no authorization at all. `settle` must need none.
+- A model-based property test (`src/model_test.rs`, proptest, random sequences of up to 39 calls by five actors across several auctions). The model keeps every revealed bid and clears unit by unit, a different method from the contract's bounded book. After every step the test checks that both agree on every refusal, payout, wallet balance and result, that each token's balance equals what is owed plus what is locked, that the per-auction accounts add up to the per-token totals, and that no token is created or lost. It runs 32 sequences by default; set `TB_CASES` for more.
 - A second property test: with one unit, the winner is the highest valid bid and pays the larger of the reserve and the highest other bid.
 
-`python3 scripts/mutate.py` plants 13 deliberate bugs in the contract, one at a time, and checks that the tests catch each one.
+`python3 scripts/mutate.py` plants 28 deliberate bugs in the contract one at a time, including the removal of each of the six `require_auth` calls, and checks that the tests catch each one. It writes scratch copies to the system temporary directory (set `TMPDIR` to move them).
 
-Results on 2026-12-22 (Linux x86-64, Rust 1.95, soroban-sdk 30.1): `cargo test` reports `test result: ok. 12 passed; 0 failed`, about 75 seconds of test time on a busy machine. With `TB_CASES=256 cargo test` (256 random sequences instead of the default 32) the same 12 tests pass. `python3 scripts/mutate.py` reports `13 of 13 mutants killed`. The mutants: losing bids never set the price, bids below the reserve can win, a tie goes to the later bid, unrevealed deposits are kept, a reveal may cost more than the deposit, the seller may bid, the commit window is one ledger longer, the settled check is removed, withdraw does not clear the credit, the commitment leaves out the bidder, unsold units are not returned to the seller, the marginal bid gets its full quantity, and withdraw does not reduce what is owed.
-
-The model test runs 32 sequences by default so that `cargo test` stays quick; set `TB_CASES` for a longer run.
+RESULTS_PLACEHOLDER
 
 ## On testnet
 
-One full run of `scripts/testnet-demo.sh` on 2026-12-22 (auction 1, reserve 1 XLM per TBOND, 10 TBOND for sale):
-
-- Tenderbox contract: `CCQDNIBKS4JXHMFQL5KVCGDQNMSG2FE7ZDWGPWQKXH4GVPFSYNNSIJYI` (https://stellar.expert/explorer/testnet/contract/CCQDNIBKS4JXHMFQL5KVCGDQNMSG2FE7ZDWGPWQKXH4GVPFSYNNSIJYI)
-- TBOND asset contract: `CCDUGAB4UC2CGYKTPPAFI76WIYHW4CI7PARPRJGBC4BJUDEEGYD4OXV4`
-- Native XLM asset contract: `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`
-- Wasm hash: `db360775fb2c8abaa0f4069b3003e59faac32293caac1020278ae10d910dbd67`
-
-| Step | Transaction |
-|---|---|
-| deploy | https://stellar.expert/explorer/testnet/tx/dff176e8cffa085d87531726dc60a071021aa11708d604a560e1a67088b33e2b |
-| create (seller escrows 10 TBOND) | https://stellar.expert/explorer/testnet/tx/bf0cb3e5fd159aa9df8b38ea26b8af8a1bb8637ca239fc6bc836bb725abe9a47 |
-| alice commit (25 XLM deposit) | https://stellar.expert/explorer/testnet/tx/03abf9e119e882829c3f7ae069df29d269ebf3f3cc4b46075a905cfa465d34cc |
-| bob commit (12 XLM deposit) | https://stellar.expert/explorer/testnet/tx/9497732a667e0616ee78bf2ba3cc60b056fafcf5e0f4cf0f52c9bae5e407bc98 |
-| carol commit (10 XLM deposit) | https://stellar.expert/explorer/testnet/tx/155e0c88b83fd71ededb513d5a1dc764b4874a0f659f5cb0c69230900107959e |
-| alice reveal (6 at 3) | https://stellar.expert/explorer/testnet/tx/295ba96050f84db261833392c0a0dff22ec1d04510d09cfd6a7a5982f0d86a97 |
-| bob reveal (6 at 2) | https://stellar.expert/explorer/testnet/tx/993d9cb5ee6d1ac5386c0a0084586a189d1c22fd28ce009baa597215d0cc3d96 |
-| settle (sold 10 at 2) | https://stellar.expert/explorer/testnet/tx/0b717747ef88d8decab4534cab97354d9cf19449c26aadf75b6326a9e7c40e28 |
-| seller withdraws 20 XLM | https://stellar.expert/explorer/testnet/tx/912b9520c7886dfe3bb12dd38d2591e72da20b5ca341fe1948970040953f45ba |
-| alice withdraws 6 TBOND | https://stellar.expert/explorer/testnet/tx/6ca7a36b13c270c753c5ddc9ba53db354445ff818349cdff0ce1e792d229a6c9 |
-| alice withdraws 13 XLM | https://stellar.expert/explorer/testnet/tx/ebcfb502220cd83536f61ee9ffa3ceebb494db3caccfa763dcb479581202c2d5 |
-| bob withdraws 4 TBOND | https://stellar.expert/explorer/testnet/tx/779202fc9f66a7b3e8af358adc48a05e6918b0c11a72d7997b2e38e42adf807d |
-| bob withdraws 4 XLM | https://stellar.expert/explorer/testnet/tx/a2f81bfb3d37a12ac630209656de7c02b480a82e1faf592358b67b55b0d268e0 |
-| carol withdraws her 10 XLM deposit | https://stellar.expert/explorer/testnet/tx/48689dc7e119b0a2632ab9995f4b4d9ce13e10c7e32e74437abe9b70278bffe2 |
-
-After the withdrawals the contract owed 0 and held 0 of both tokens. The `Cleared` event on the settle transaction shows `sold: 100000000, price: 2` (10 TBOND at 2 XLM each, in 7-decimal base units). A second run, from a clean clone of this repository with fresh friendbot identities, deployed contract `CDYDCXWM3K6OYNWPTNPXERD6L6M4F7ON6LF7LATQDTBQL6HCGEFEGICC` from the same Wasm hash, with the same result (settle: https://stellar.expert/explorer/testnet/tx/c01ead1d4ee32566e3a54f5bdafd8f2204025a825258f4f939d8c7026f846339). Each run of the demo deploys a new contract, so your run will print different ids.
+TESTNET_PLACEHOLDER
 
 ## Limits
 
-- Not audited. Use it on testnet only.
-- The deposit is public, so it shows an upper bound on quantity times price. Over-depositing hides the bid's size; there is no zero-knowledge privacy.
-- Bids are visible after reveal, as in any commit-reveal auction. A bidder who sees the others' reveals can choose not to reveal; that bid then cannot win and is only refunded.
-- Bidding your true value is the best strategy only when each bidder wants one unit. A bidder who wants several units can sometimes lower the clearing price by asking for fewer, as in any uniform-price auction.
-- A tie at the margin goes to the earlier bid; there is no pro-rata split.
-- Prices are whole payment-token base units per lot-token base unit, so a price below 1 base unit per base unit cannot be expressed.
+- Not audited. Testnet only.
+- The seller can bid through accounts it controls (see "What is not prevented").
+- Bids are visible after reveal, as in any commit-reveal auction.
+- A tie at the margin goes to the earlier commit; there is no pro-rata split.
+- Prices are whole payment-token base units per lot-token base unit. With two 7-decimal tokens that means whole payment tokens per lot token; a finer price cannot be expressed.
+- `supply` may be at most 99 times `min_quantity`, which is what bounds the book.
 - `scripts/commitment.sh` handles values up to 18 digits.
-- At most 32 bids per auction.
-- No front end. The contract is driven with the Stellar CLI.
-- Storage entries are extended on every write; an auction left untouched for about a month on testnet could expire from live state and would need a restore.
+- The web page has been tested only as far as the headless checks above go.
+- Testnet is reset from time to time. If the ids below are gone, `scripts/testnet-demo.sh` re-creates the whole run.

@@ -1,0 +1,12 @@
+{
+  "name": "tenderbox-web-test",
+  "private": true,
+  "type": "module",
+  "description": "Headless checks for the Tenderbox web page: the browser commitment code and read-only calls against a testnet contract.",
+  "scripts": {
+    "test": "node test.mjs"
+  },
+  "devDependencies": {
+    "@stellar/stellar-sdk": "17.4.0"
+  }
+}

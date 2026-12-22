@@ -2,3 +2,5 @@ target/
 demo-output/
 .stellar/
 contracts/*/test_snapshots/
+contracts/*/proptest-regressions/
+web/node_modules/

@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tenderbox</title>
+<script src="https://cdn.jsdelivr.net/npm/@stellar/stellar-sdk@17.4.0/dist/stellar-sdk.min.js"></script>
+<script src="https://unpkg.com/@stellar/varial-sdk@7.0.0/build/index.min.js"></script>
+<style>
+  :root {
+    --bg: #f7f6f2; --fg: #1d1d1b; --muted: #6b6a64; --line: #d9d6cc;
+    --card: #ffffff; --accent: #1f5f8b; --bad: #a33a2a; --good: #2f6b3a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161614; --fg: #ecebe6; --muted: #9b9a93; --line: #34332f;
+      --card: #1e1e1b; --accent: #7fb3d9; --bad: #e08a7a; --good: #8fc79a; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  p.lead { color: var(--muted); margin: 0 0 24px; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 6px;
+    padding: 16px; margin-bottom: 16px; }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 8px 0 2px; }
+  input { width: 100%; padding: 7px 8px; font: inherit; color: var(--fg); background: var(--bg);
+    border: 1px solid var(--line); border-radius: 4px; }
+  .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 0 12px; }
+  button { margin-top: 12px; margin-right: 8px; padding: 7px 14px; font: inherit; cursor: pointer;
+    color: var(--bg); background: var(--accent); border: 0; border-radius: 4px; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.plain { color: var(--accent); background: transparent; border: 1px solid var(--accent); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  td, th { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: normal; width: 40%; }
+  code, .mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; word-break: break-all; }
+  #log { font-family: ui-monospace, Menlo, monospace; font-size: 12px; white-space: pre-wrap;
+    word-break: break-all; color: var(--muted); }
+  .bad { color: var(--bad); } .good { color: var(--good); }
+  .note { font-size: 13px; color: var(--muted); margin: 8px 0 0; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Tenderbox</h1>
+  <p class="lead">Sealed-bid, single-price auctions of Stellar tokens. Testnet only.</p>
+
+  <section>
+    <h2>Wallet and auction</h2>
+    <div class="row">
+      <div><label for="contract">Contract id</label><input id="contract" class="mono"></div>
+      <div><label for="auctionId">Auction id</label><input id="auctionId" value="1" inputmode="numeric"></div>
+    </div>
+    <button id="connect">Connect Varial (Freighter)</button>
+    <button id="load" class="plain">Load auction</button>
+    <p class="note" id="who">Not connected.</p>
+  </section>
+
+  <section>
+    <h2>Auction</h2>
+    <table id="view"><tr><td>Load an auction to see its terms.</td></tr></table>
+  </section>
+
+  <section>
+    <h2>1. Commit a sealed bid</h2>
+    <div class="row">
+      <div><label for="qty">Quantity (lot tokens)</label><input id="qty" value="1"></div>
+      <div><label for="price">Price per token (whole payment tokens)</label><input id="price" value="2" inputmode="numeric"></div>
+      <div><label for="deposit">Deposit (payment tokens)</label><input id="deposit" value="10"></div>
+    </div>
+    <p class="note">The deposit must cover quantity times price. Deposit more to hide the size of your bid. The commitment and the random salt are made in this page; nothing about your bid leaves the browser until you reveal.</p>
+    <button id="seal">Seal bid and save bid file</button>
+    <button id="commit" disabled>Send commit</button>
+    <p class="note mono" id="sealed"></p>
+  </section>
+
+  <section>
+    <h2>2. Reveal</h2>
+    <label for="bidfile">Bid file saved at commit</label>
+    <input id="bidfile" type="file" accept="application/json">
+    <button id="reveal">Send reveal</button>
+    <p class="note">If you do not reveal during the reveal window, your bid cannot win and the auction's forfeit share of your deposit is locked.</p>
+  </section>
+
+  <section>
+    <h2>3. Settle and claim</h2>
+    <button id="settle" class="plain">Settle</button>
+    <button id="claim">Claim my payout</button>
+    <button id="claimSeller" class="plain">Claim as seller</button>
+  </section>
+
+  <section>
+    <h2>Activity</h2>
+    <div id="log"></div>
+  </section>
+</main>
+
+<script type="module">
+import * as tb from "./tenderbox.js";
+
+// Deployed by scripts/testnet-demo.sh; replace with your own contract id.
+const DEFAULT_CONTRACT = "CONTRACT_ID_PLACEHOLDER";
+const sdk = window.StellarSdk;
+const wallet = window.freighterApi;
+const net = tb.TESTNET;
+const $ = (id) => document.getElementById(id);
+let me = null;
+let sealed = null;
+
+$("contract").value = new URLSearchParams(location.search).get("contract") || DEFAULT_CONTRACT;
+
+function log(msg, cls) {
+  const line = document.createElement("div");
+  if (cls) line.className = cls;
+  line.textContent = new Date().toISOString().slice(11, 19) + "  " + msg;
+  $("log").prepend(line);
+}
+
+function logTx(label, hash) {
+  const line = document.createElement("div");
+  line.className = "good";
+  line.append(new Date().toISOString().slice(11, 19) + "  " + label + ": ");
+  const a = document.createElement("a");
+  a.href = `${net.explorer}/tx/${hash}`;
+  a.textContent = hash;
+  a.target = "_blank";
+  a.rel = "noopener";
+  line.append(a);
+  $("log").prepend(line);
+}
+
+const contractId = () => $("contract").value.trim();
+const auctionId = () => BigInt($("auctionId").value.trim());
+
+async function connect() {
+  if (!wallet) throw new Error("the Varial SDK did not load");
+  const c = await wallet.isConnected();
+  if (!c.isConnected) throw new Error("Varial (formerly Freighter) is not installed in this browser");
+  const r = await wallet.requestAccess();
+  if (r.error) throw new Error(r.error.message || String(r.error));
+  me = r.address;
+  $("who").textContent = "Connected as " + me + ". Make sure the wallet is set to Testnet.";
+  log("connected " + me);
+}
+
+function row(table, k, v) {
+  const tr = table.insertRow();
+  const th = document.createElement("th");
+  th.textContent = k;
+  const td = tr.insertCell();
+  td.className = "mono";
+  td.textContent = v;
+  tr.prepend(th);
+}
+
+async function load() {
+  const id = auctionId();
+  const a = await tb.read(sdk, net, contractId(), "auction", { id });
+  const phase = await tb.read(sdk, net, contractId(), "phase", { id });
+  const book = await tb.read(sdk, net, contractId(), "book", { id });
+  const t = a.terms;
+  const v = $("view");
+  v.replaceChildren();
+  row(v, "Phase", ["taking sealed bids", "revealing bids", "waiting for settlement", "settled"][Number(phase)] ?? String(phase));
+  row(v, "Seller", a.seller);
+  row(v, "Lot token", t.lot_token);
+  row(v, "Payment token", t.pay_token);
+  row(v, "Supply", tb.fmt(t.supply));
+  row(v, "Reserve per token", String(t.reserve));
+  row(v, "Smallest quantity", tb.fmt(t.min_quantity));
+  row(v, "Smallest deposit", tb.fmt(a.deposit_floor));
+  row(v, "Forfeit if not revealed", (t.forfeit_bps / 100) + "%");
+  row(v, "Approved bidders only", t.allowlist ? "yes" : "no");
+  row(v, "Commits through ledger", String(a.commit_end));
+  row(v, "Reveals through ledger", String(a.reveal_end));
+  row(v, "Bids committed", String(a.bid_count));
+  row(v, "Revealed bids in the book", String(book.length));
+  if (a.settled) {
+    row(v, "Sold", tb.fmt(a.sold));
+    row(v, "Clearing price per token", String(a.price));
+  }
+  if (me) {
+    if (t.allowlist) {
+      const ok = await tb.read(sdk, net, contractId(), "approved", { id, bidder: me });
+      row(v, "You are approved", ok ? "yes" : "no");
+    }
+    try {
+      const b = await tb.read(sdk, net, contractId(), "bid", { id, bidder: me });
+      row(v, "Your bid", `deposit ${tb.fmt(b.deposit)}, ${b.revealed ? "revealed" : "sealed"}${b.claimed ? ", claimed" : ""}`);
+    } catch {
+      row(v, "Your bid", "none");
+    }
+  }
+  log("loaded auction " + id);
+}
+
+function download(name, text) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+  a.download = name;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+async function seal() {
+  if (!me) throw new Error("connect a wallet first");
+  const id = auctionId();
+  const quantity = tb.parseAmount($("qty").value);
+  const price = BigInt($("price").value.trim());
+  const deposit = tb.parseAmount($("deposit").value);
+  if (quantity * price > deposit) throw new Error("the deposit does not cover quantity times price");
+  const salt = tb.randomSalt();
+  const c = await tb.commitment(id, me, quantity, price, salt);
+  sealed = { contract: contractId(), id: id.toString(), bidder: me, quantity: quantity.toString(),
+    price: price.toString(), deposit: deposit.toString(), salt, commitment: c };
+  download(`tenderbox-bid-${id}-${me.slice(0, 6)}.json`, JSON.stringify(sealed, null, 2));
+  $("sealed").textContent = "Commitment " + c + ". Keep the downloaded bid file: you need it to reveal.";
+  $("commit").disabled = false;
+}
+
+async function sign(xdr) {
+  const r = await wallet.signTransaction(xdr, { networkPassphrase: net.passphrase, address: me });
+  if (r.error) throw new Error(r.error.message || String(r.error));
+  return r.signedTxXdr;
+}
+
+async function call(label, name, v) {
+  if (!me) throw new Error("connect a wallet first");
+  log(label + "...");
+  const r = await tb.send(sdk, net, contractId(), me, name, v, sign);
+  logTx(label, r.hash);
+  if (r.result !== null && r.result !== undefined) log(label + " returned " + JSON.stringify(r.result, (k, x) => typeof x === "bigint" ? x.toString() : x));
+  await load();
+}
+
+async function reveal() {
+  const f = $("bidfile").files[0];
+  const bid = f ? JSON.parse(await f.text()) : sealed;
+  if (!bid) throw new Error("choose the bid file you saved at commit");
+  if (bid.bidder !== me) throw new Error("this bid file belongs to " + bid.bidder);
+  const check = await tb.commitment(BigInt(bid.id), bid.bidder, BigInt(bid.quantity), BigInt(bid.price), bid.salt);
+  if (check !== bid.commitment) throw new Error("the bid file does not match its commitment");
+  await call("reveal", "reveal", { id: BigInt(bid.id), bidder: me, quantity: bid.quantity, price: bid.price, salt: bid.salt });
+}
+
+function on(id, fn) {
+  $(id).addEventListener("click", async () => {
+    try { await fn(); } catch (e) { log(String(e.message || e), "bad"); }
+  });
+}
+
+on("connect", connect);
+on("load", load);
+on("seal", seal);
+on("commit", () => call("commit", "commit", { id: BigInt(sealed.id), bidder: me, commitment: sealed.commitment, deposit: sealed.deposit }));
+on("reveal", reveal);
+on("settle", () => call("settle", "settle", { id: auctionId() }));
+on("claim", () => call("claim", "claim", { id: auctionId(), bidder: me }));
+on("claimSeller", () => call("claim as seller", "claim_seller", { id: auctionId() }));
+</script>
+</body>
+</html>
