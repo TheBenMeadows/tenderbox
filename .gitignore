@@ -1,3 +1,4 @@
 target/
 demo-output/
 .stellar/
+contracts/*/test_snapshots/
