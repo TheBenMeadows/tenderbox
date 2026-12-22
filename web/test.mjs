@@ -10,6 +10,10 @@
 //    how the page encodes u64, address, i128 and bytes arguments.
 import * as sdk from "@stellar/stellar-sdk";
 import * as tb from "./tenderbox.js";
+import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 let failed = 0;
 function check(name, ok, detail = "") {
@@ -23,6 +27,22 @@ const got = await tb.commitment(7n, addr, 3n, 1250000n, "ab".repeat(32));
 check("commitment matches the fixed vector", got === VECTOR, got);
 check("amount parsing", tb.parseAmount("2.5") === 25000000n && tb.fmt(25000000n) === "2.5");
 check("random salts are 32 bytes", /^[0-9a-f]{64}$/.test(tb.randomSalt()));
+
+// The page's own script must at least parse.
+const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+const inline = /<script type="module">([\s\S]*?)<\/script>/.exec(html);
+let parses = false;
+if (inline) {
+  const f = join(mkdtempSync(join(tmpdir(), "tb-page-")), "page.mjs");
+  writeFileSync(f, inline[1]);
+  try {
+    execFileSync(process.execPath, ["--check", f], { stdio: "pipe" });
+    parses = true;
+  } catch (e) {
+    console.log(String(e.stderr));
+  }
+}
+check("index.html module script parses", parses);
 
 const contract = process.argv[2] || process.env.TENDERBOX_CONTRACT;
 if (contract) {

@@ -23,7 +23,7 @@ It also works as a plain auction primitive for any Stellar Asset Contract token,
 
 ## What the contract enforces
 
-- **No bid cap, bounded work.** Commits are stored one per bidder, so any number of buyers can bid. Revealed bids enter a book sorted by price, and a bid leaves the book as soon as the bids above it hold more units than are for sale, because it can then neither win a unit nor set the price. `create` requires `supply <= 99 * min_quantity`, which keeps the book at 100 bids or fewer. `settle` reads and writes only the auction and its book, and each claim reads only its own bid and the book. Measured in the test suite with 300 bidders on one auction (`many_bidders_keep_the_book_bounded`): the book peaked at 100 bids, the most expensive reveal used 3.4 million CPU instructions and settlement used 4.9 million instructions and 2.8 MB, against a per-transaction limit of 100 million instructions.
+- **No bid cap, bounded work.** Commits are stored one per bidder, so any number of buyers can bid. Revealed bids enter a book sorted by price, and a bid leaves the book as soon as the bids above it hold more units than are for sale, because it can then neither win a unit nor set the price. `create` requires `supply <= 99 * min_quantity`, which keeps the book at 100 bids or fewer. `settle` reads and writes only the auction and its book, and each claim reads only its own bid and the book. Measured in the test suite with 300 bidders on one auction (`many_bidders_keep_the_book_bounded`): the book peaked at 100 bids, the most expensive reveal used 3.4 million CPU instructions, and settlement used 3.4 million instructions and 2.1 MB of memory. Testnet's limits per transaction, read from its ledger configuration on 2026-12-22, are 400 million instructions and 40 MB, so a full book uses under 1 percent of each.
 - **Dust bids do not block anyone.** Every deposit must be at least `max(min_deposit, reserve * min_quantity)`, the cost of the smallest valid bid, and since there is no cap, cheap bids cannot fill up an auction.
 - **Not revealing costs something.** A bid that is never revealed cannot win and forfeits `forfeit_bps` of its deposit (the demo uses 50 percent). Forfeits are locked in the contract for good and shown by `locked(token)`. They go to nobody: if they went to the seller, a seller could shill-bid and recover the forfeits, and if they went to the other bidders, a seller could collect them through its own revealed shill bids.
 - **Allowlist.** With `allowlist` on, only addresses the seller approved can commit.
@@ -141,11 +141,39 @@ Not tested headlessly: the wallet extension itself (connecting, and Varial's `si
 
 `python3 scripts/mutate.py` plants 28 deliberate bugs in the contract one at a time, including the removal of each of the six `require_auth` calls, and checks that the tests catch each one. It writes scratch copies to the system temporary directory (set `TMPDIR` to move them).
 
-RESULTS_PLACEHOLDER
+Results on 2026-12-22 (Linux x86-64, Rust 1.95, Stellar CLI 30.0.1, soroban-sdk 30.1): `cargo test` reports `test result: ok. 21 passed; 0 failed`, about 3.5 minutes of test time on a busy 12-core machine, most of it the 300-bidder test and the model test. `python3 scripts/mutate.py` reports `28 of 28 mutants killed`. The mutants: losing bids never set the price; bids below the reserve enter the book; a tie goes to the later commit; sealed bids forfeit nothing; forfeits go to the seller; a reveal may cost more than the deposit; the seller may bid; the commit window is one ledger longer; an auction can be settled twice; a bid can be claimed twice; the commitment leaves out the bidder; unsold units are not returned; the marginal bid gets its full quantity; the allowlist is ignored; the deposit floor is ignored; a reserve of 0 is accepted; the book drops a bid that can still set the price; the book never drops a bid; storage TTL is never extended; fee-taking tokens are accepted; a reveal does not release the bid's forfeit; a claim does not reduce the auction's account; and each of the six `require_auth` calls removed in turn (create, approve, commit, reveal, claim, claim_seller). The mutation run takes about 90 minutes on that machine. `node test.mjs` and `node test-write.mjs` against the contract below printed `all checks passed` and `all write-path checks passed`.
 
 ## On testnet
 
-TESTNET_PLACEHOLDER
+Run of `scripts/testnet-demo.sh` on 2026-12-22 (auction 1, the regulated-asset case described above). Every check in the script printed `ok`, ending with `RESULT: OK - every payout, the clearing price and the final balances match`. Dave's refused commit fails in simulation (`Error(Contract, #21)`, NotApproved), so it has no transaction.
+
+- Tenderbox contract: `CDRUR7BXUNQXG6WCRDH7D7BF7CKCR63IY3BQUIXNLISCEMFJCOHBVVKN` (https://stellar.expert/explorer/testnet/contract/CDRUR7BXUNQXG6WCRDH7D7BF7CKCR63IY3BQUIXNLISCEMFJCOHBVVKN)
+- TBILL asset contract (AUTH_REQUIRED issuer `GAKJT6I4JLLBIVLEKYQ7RCGKT7XYT5WA7B2HO3TYX6AUTCOCTQYWVV5U`): `CDYVZCXX3CEV5RHRZWI4RVKAEYU5NPVJTAPMSC7EJSIEEWXWV73FPGCR`
+- Native XLM asset contract: `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`
+- Wasm hash: `81ddce06a9bffa846cda692cef04b0ddb2e0c438a84c69648151c2662f269e3c`
+
+| Step | Transaction |
+|---|---|
+| seller sets AUTH_REQUIRED on its account | https://stellar.expert/explorer/testnet/tx/3206a022595e83d1ae132107104e1e0ecad94441295f2aeab0d08e9b5f31674d |
+| alice opens a TBILL trustline | https://stellar.expert/explorer/testnet/tx/0d44bfcd7aeced597c0df267993515c54a8918f777b4c4d4b946849b2ee31964 |
+| issuer authorizes alice to hold TBILL | https://stellar.expert/explorer/testnet/tx/114bc2533038518a9665465c97ab4697e213f42689a92125a651097717b3adb0 |
+| deploy the TBILL asset contract | https://stellar.expert/explorer/testnet/tx/3695f883ccb6a67611822608407a32f8a4d0a4bb8a7a82e42a65a20626fba044 |
+| deploy Tenderbox | https://stellar.expert/explorer/testnet/tx/d1401cf95dd6a5062411c185ecca2fc2d529ddeb1e9af9ff84714835aaa2c9c3 |
+| issuer authorizes the contract to hold TBILL | https://stellar.expert/explorer/testnet/tx/fec3c76daf1db2de8165412e8ac64faa15fdea1bd01d323c1f11dc44b04a0c14 |
+| create (10 TBILL escrowed, allowlist on, 50% forfeit) | https://stellar.expert/explorer/testnet/tx/f4d53d8cac1ec92c8fe89a94be752729d62870cac78332f88b77cfc46cc19a50 |
+| approve alice, bob and carol | https://stellar.expert/explorer/testnet/tx/441465dac887c552f6d6cd7d53e9a486805d06b9e6a00a29c128c55bcb4898cf |
+| alice commits (25 XLM deposit) | https://stellar.expert/explorer/testnet/tx/a1be727cb20776f7041e22243489b1f3300504121bf250956bf38d0271202f16 |
+| bob commits (12 XLM deposit) | https://stellar.expert/explorer/testnet/tx/c5572218b6c36032998a4316279adbf6d0a9165b0d121074dbb40377d41c3bd1 |
+| carol commits (10 XLM deposit) | https://stellar.expert/explorer/testnet/tx/675873a850773a7ac081e39fa5740e722e48dfb916cf975f354841af84184f14 |
+| alice reveals 6 at 3 | https://stellar.expert/explorer/testnet/tx/bd5094e2d1b7c4bc072c72ed14d9cb17f7105ab981c52692b1a260c9661ea6aa |
+| bob reveals 6 at 2 | https://stellar.expert/explorer/testnet/tx/525a7db6c31fd278fcdb00f06f99150c39b5e457cee912cf62a648afd611326e |
+| settle by dave: sold 10 at 2 | https://stellar.expert/explorer/testnet/tx/e16ddd5d6d53236e0096108e9b2e8bf0f435aa4225e111d1ec859c37ffd9bcf8 |
+| alice claims 6 TBILL and 13 XLM | https://stellar.expert/explorer/testnet/tx/653f702c4be51374e02df35ca106e431faa5d796e616c2a032f0fab8c1d2a673 |
+| bob claims 4 TBILL and 4 XLM | https://stellar.expert/explorer/testnet/tx/899db273209e6388359e697711dabcac678fc64df7cbc855305d9ed1888bf3bf |
+| carol claims 5 XLM (5 XLM locked) | https://stellar.expert/explorer/testnet/tx/41b778a5d3f502528ecabc6a5caa912f471a48591b6737883eb47296ac7cc18e |
+| seller claims 20 XLM | https://stellar.expert/explorer/testnet/tx/292cdac48a8979bb180f89328338c9fdf3f1a3ab1767b52485624b893ed5f891 |
+
+After the claims the contract owes 0 TBILL and 0 XLM and holds exactly carol's 5 locked XLM. The same contract also holds auctions 2 and 3, opened by `web/test-write.mjs` runs. Each run of the demo deploys a new contract, so your run prints different ids.
 
 ## Limits
 
