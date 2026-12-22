@@ -4,3 +4,4 @@ demo-output/
 contracts/*/test_snapshots/
 contracts/*/proptest-regressions/
 web/node_modules/
+__pycache__/
