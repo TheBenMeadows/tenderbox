@@ -31,13 +31,13 @@ fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         2 => (0..ACTORS, 1i128..=6, 0i128..=6, 1u32..=4, 1u32..=4)
             .prop_map(|(seller, supply, reserve, cw, rw)| Op::Create { seller, supply, reserve, cw, rw }),
-        5 => (1u64..=4, 0..ACTORS, 1i128..=7, 1i128..=8, -3i128..=12, any::<u8>())
+        5 => (1u64..=3, 0..ACTORS, 1i128..=7, 1i128..=8, -3i128..=12, any::<u8>())
             .prop_map(|(auction, bidder, q, p, extra, salt)| Op::Commit { auction, bidder, q, p, extra, salt }),
-        4 => (1u64..=4, 0..ACTORS, prop::bool::weighted(0.15))
+        4 => (1u64..=3, 0..ACTORS, prop::bool::weighted(0.15))
             .prop_map(|(auction, bidder, wrong_salt)| Op::Reveal { auction, bidder, wrong_salt }),
-        3 => (1u32..=3).prop_map(|n| Op::Advance { n }),
-        2 => (1u64..=4).prop_map(|auction| Op::Settle { auction }),
-        2 => (0..ACTORS, 0usize..2).prop_map(|(actor, token)| Op::Withdraw { actor, token }),
+        3 => (1u32..=6).prop_map(|n| Op::Advance { n }),
+        2 => (1u64..=3).prop_map(|auction| Op::Settle { auction }),
+        3 => (0..ACTORS, 0usize..2).prop_map(|(actor, token)| Op::Withdraw { actor, token }),
     ]
 }
 

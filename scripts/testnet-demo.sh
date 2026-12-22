@@ -35,7 +35,20 @@ for tool in stellar xxd curl; do
   command -v "$tool" > /dev/null || { echo "missing tool: $tool" >&2; exit 1; }
 done
 
-st() { stellar "$@" --config-dir "$CFG"; }
+# Runs stellar with the demo's config dir, placed before any "--" so that it
+# is not read as a contract function argument.
+st() {
+  local args=() a seen=0
+  for a in "$@"; do
+    if [ "$a" = "--" ] && [ $seen = 0 ]; then
+      args+=(--config-dir "$CFG")
+      seen=1
+    fi
+    args+=("$a")
+  done
+  [ $seen = 1 ] || args+=(--config-dir "$CFG")
+  stellar "${args[@]}"
+}
 say() { printf '\n== %s\n' "$*" | tee -a "$LOG"; }
 
 # Runs a command, records its transaction hash under a label, prints stdout.
@@ -50,12 +63,13 @@ tx() {
     exit 1
   fi
   cat "$err" >> "$LOG"
+  # The CLI logs "Signing transaction: <hash>" for each transaction it sends
+  # (a contract deploy sends two: the Wasm upload and the deploy).
   local hash
-  hash=$(grep -oE '[0-9a-f]{64}' "$err" | tail -1 || true)
-  rm -f "$err"
-  if [ -n "$hash" ]; then
+  for hash in $(grep -oE 'Signing (fee bump )?transaction: [0-9a-f]{64}' "$err" | grep -oE '[0-9a-f]{64}' || true); do
     printf '%s\t%s\thttps://stellar.expert/explorer/testnet/tx/%s\n' "$label" "$hash" "$hash" >> "$TXS"
-  fi
+  done
+  rm -f "$err"
   printf '%s\n' "$out" >> "$LOG"
   printf '%s' "$out"
 }

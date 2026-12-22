@@ -95,6 +95,11 @@ fn single_unit_is_second_price() {
         w.tb.withdraw(who, &w.lot);
         w.tb.withdraw(who, &w.pay);
     }
+    for who in [&seller, &a, &b, &c] {
+        assert_eq!(w.tb.credit(who, &w.lot), 0);
+        assert_eq!(w.tb.credit(who, &w.pay), 0);
+        assert_eq!(w.tb.withdraw(who, &w.pay), 0);
+    }
     assert_eq!(w.bal(&w.lot, &a), 1);
     assert_eq!(w.bal(&w.pay, &a), 960);
     assert_eq!(w.bal(&w.pay, &seller), 40);

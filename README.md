@@ -75,16 +75,42 @@ The contract also has a `commitment` view, but calling it through an RPC shows y
 `cargo test` runs:
 
 - Unit tests (`src/test.rs`) for single-unit second price, a multi-unit auction with a partial fill, an exact fill priced at the highest losing bid, an undersubscribed auction priced at the reserve with unsold units returned, unrevealed bids, ties, a copied commitment, the 32-bid limit, every refusal, and a fixed commitment vector shared with `scripts/commitment.sh` so the shell helper and the contract agree.
-- A model-based property test (`src/model_test.rs`, proptest, 200 random sequences of up to 44 calls by four actors across several auctions). It runs every call against the contract and against an independent model that clears auctions unit by unit, a different method from the contract's. After every step it checks that both agree on every refusal, every credit, every wallet balance and every result, that each token's escrow balance equals what the contract owes, and that no token is created or lost.
+- A model-based property test (`src/model_test.rs`, proptest, random sequences of up to 35 calls by four actors across several auctions). It runs every call against the contract and against an independent model that clears auctions unit by unit, a different method from the contract's. After every step it checks that both agree on every refusal, every credit, every wallet balance and every result, that each token's escrow balance equals what the contract owes, and that no token is created or lost.
 - A second property test: with one unit, the winner is the highest valid bid and pays the larger of the reserve and the highest other bid.
 
 `python3 scripts/mutate.py` plants 13 deliberate bugs in the contract, one at a time, and checks that the tests catch each one.
 
-RESULTS_PLACEHOLDER
+Results on 2026-12-22 (Linux x86-64, Rust 1.95, soroban-sdk 30.1): `cargo test` reports `test result: ok. 12 passed; 0 failed`, about 75 seconds of test time on a busy machine. With `TB_CASES=256 cargo test` (256 random sequences instead of the default 32) the same 12 tests pass. `python3 scripts/mutate.py` reports `13 of 13 mutants killed`. The mutants: losing bids never set the price, bids below the reserve can win, a tie goes to the later bid, unrevealed deposits are kept, a reveal may cost more than the deposit, the seller may bid, the commit window is one ledger longer, the settled check is removed, withdraw does not clear the credit, the commitment leaves out the bidder, unsold units are not returned to the seller, the marginal bid gets its full quantity, and withdraw does not reduce what is owed.
+
+The model test runs 32 sequences by default so that `cargo test` stays quick; set `TB_CASES` for a longer run.
 
 ## On testnet
 
-TESTNET_PLACEHOLDER
+One full run of `scripts/testnet-demo.sh` on 2026-12-22 (auction 1, reserve 1 XLM per TBOND, 10 TBOND for sale):
+
+- Tenderbox contract: `CCQDNIBKS4JXHMFQL5KVCGDQNMSG2FE7ZDWGPWQKXH4GVPFSYNNSIJYI` (https://stellar.expert/explorer/testnet/contract/CCQDNIBKS4JXHMFQL5KVCGDQNMSG2FE7ZDWGPWQKXH4GVPFSYNNSIJYI)
+- TBOND asset contract: `CCDUGAB4UC2CGYKTPPAFI76WIYHW4CI7PARPRJGBC4BJUDEEGYD4OXV4`
+- Native XLM asset contract: `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`
+- Wasm hash: `db360775fb2c8abaa0f4069b3003e59faac32293caac1020278ae10d910dbd67`
+
+| Step | Transaction |
+|---|---|
+| deploy | https://stellar.expert/explorer/testnet/tx/dff176e8cffa085d87531726dc60a071021aa11708d604a560e1a67088b33e2b |
+| create (seller escrows 10 TBOND) | https://stellar.expert/explorer/testnet/tx/bf0cb3e5fd159aa9df8b38ea26b8af8a1bb8637ca239fc6bc836bb725abe9a47 |
+| alice commit (25 XLM deposit) | https://stellar.expert/explorer/testnet/tx/03abf9e119e882829c3f7ae069df29d269ebf3f3cc4b46075a905cfa465d34cc |
+| bob commit (12 XLM deposit) | https://stellar.expert/explorer/testnet/tx/9497732a667e0616ee78bf2ba3cc60b056fafcf5e0f4cf0f52c9bae5e407bc98 |
+| carol commit (10 XLM deposit) | https://stellar.expert/explorer/testnet/tx/155e0c88b83fd71ededb513d5a1dc764b4874a0f659f5cb0c69230900107959e |
+| alice reveal (6 at 3) | https://stellar.expert/explorer/testnet/tx/295ba96050f84db261833392c0a0dff22ec1d04510d09cfd6a7a5982f0d86a97 |
+| bob reveal (6 at 2) | https://stellar.expert/explorer/testnet/tx/993d9cb5ee6d1ac5386c0a0084586a189d1c22fd28ce009baa597215d0cc3d96 |
+| settle (sold 10 at 2) | https://stellar.expert/explorer/testnet/tx/0b717747ef88d8decab4534cab97354d9cf19449c26aadf75b6326a9e7c40e28 |
+| seller withdraws 20 XLM | https://stellar.expert/explorer/testnet/tx/912b9520c7886dfe3bb12dd38d2591e72da20b5ca341fe1948970040953f45ba |
+| alice withdraws 6 TBOND | https://stellar.expert/explorer/testnet/tx/6ca7a36b13c270c753c5ddc9ba53db354445ff818349cdff0ce1e792d229a6c9 |
+| alice withdraws 13 XLM | https://stellar.expert/explorer/testnet/tx/ebcfb502220cd83536f61ee9ffa3ceebb494db3caccfa763dcb479581202c2d5 |
+| bob withdraws 4 TBOND | https://stellar.expert/explorer/testnet/tx/779202fc9f66a7b3e8af358adc48a05e6918b0c11a72d7997b2e38e42adf807d |
+| bob withdraws 4 XLM | https://stellar.expert/explorer/testnet/tx/a2f81bfb3d37a12ac630209656de7c02b480a82e1faf592358b67b55b0d268e0 |
+| carol withdraws her 10 XLM deposit | https://stellar.expert/explorer/testnet/tx/48689dc7e119b0a2632ab9995f4b4d9ce13e10c7e32e74437abe9b70278bffe2 |
+
+After the withdrawals the contract owed 0 and held 0 of both tokens. The `Cleared` event on the settle transaction shows `sold: 100000000, price: 2` (10 TBOND at 2 XLM each, in 7-decimal base units). Each run of the demo deploys a new contract, so your run will print different ids.
 
 ## Limits
 
