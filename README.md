@@ -36,7 +36,7 @@ Requirements: Rust 1.91 or later with the `wasm32v1-none` target, Stellar CLI 30
 
 ```
 rustup target add wasm32v1-none
-cargo install --locked stellar-cli    # or a release binary from https://github.com/stellar/stellar-cli/releases/tag/v30.0.1
+cargo install --locked stellar-cli --version 30.0.1    # or a release binary from https://github.com/stellar/stellar-cli/releases/tag/v30.0.1
 ```
 
 Clone, test and build:
@@ -110,13 +110,14 @@ One full run of `scripts/testnet-demo.sh` on 2026-12-22 (auction 1, reserve 1 XL
 | bob withdraws 4 XLM | https://stellar.expert/explorer/testnet/tx/a2f81bfb3d37a12ac630209656de7c02b480a82e1faf592358b67b55b0d268e0 |
 | carol withdraws her 10 XLM deposit | https://stellar.expert/explorer/testnet/tx/48689dc7e119b0a2632ab9995f4b4d9ce13e10c7e32e74437abe9b70278bffe2 |
 
-After the withdrawals the contract owed 0 and held 0 of both tokens. The `Cleared` event on the settle transaction shows `sold: 100000000, price: 2` (10 TBOND at 2 XLM each, in 7-decimal base units). Each run of the demo deploys a new contract, so your run will print different ids.
+After the withdrawals the contract owed 0 and held 0 of both tokens. The `Cleared` event on the settle transaction shows `sold: 100000000, price: 2` (10 TBOND at 2 XLM each, in 7-decimal base units). A second run, from a clean clone of this repository with fresh friendbot identities, deployed contract `CDYDCXWM3K6OYNWPTNPXERD6L6M4F7ON6LF7LATQDTBQL6HCGEFEGICC` from the same Wasm hash, with the same result (settle: https://stellar.expert/explorer/testnet/tx/c01ead1d4ee32566e3a54f5bdafd8f2204025a825258f4f939d8c7026f846339). Each run of the demo deploys a new contract, so your run will print different ids.
 
 ## Limits
 
 - Not audited. Use it on testnet only.
 - The deposit is public, so it shows an upper bound on quantity times price. Over-depositing hides the bid's size; there is no zero-knowledge privacy.
 - Bids are visible after reveal, as in any commit-reveal auction. A bidder who sees the others' reveals can choose not to reveal; that bid then cannot win and is only refunded.
+- Bidding your true value is the best strategy only when each bidder wants one unit. A bidder who wants several units can sometimes lower the clearing price by asking for fewer, as in any uniform-price auction.
 - A tie at the margin goes to the earlier bid; there is no pro-rata split.
 - Prices are whole payment-token base units per lot-token base unit, so a price below 1 base unit per base unit cannot be expressed.
 - `scripts/commitment.sh` handles values up to 18 digits.
