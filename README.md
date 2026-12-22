@@ -173,7 +173,7 @@ Run of `scripts/testnet-demo.sh` on 2026-12-22 (auction 1, the regulated-asset c
 | carol claims 5 XLM (5 XLM locked) | https://stellar.expert/explorer/testnet/tx/41b778a5d3f502528ecabc6a5caa912f471a48591b6737883eb47296ac7cc18e |
 | seller claims 20 XLM | https://stellar.expert/explorer/testnet/tx/292cdac48a8979bb180f89328338c9fdf3f1a3ab1767b52485624b893ed5f891 |
 
-After the claims the contract owes 0 TBILL and 0 XLM and holds exactly carol's 5 locked XLM. The same contract also holds auctions 2 and 3, opened by `web/test-write.mjs` runs. Each run of the demo deploys a new contract, so your run prints different ids.
+After the claims the contract owes 0 TBILL and 0 XLM and holds exactly carol's 5 locked XLM. The same contract also holds auctions 2 and 3, opened by `web/test-write.mjs` runs. A second run, from a clean clone of this repository with fresh friendbot identities, deployed contract `CA65QFOEQ4BWSKR5TOZPG3VGHOAB3SKZWL23XWZKAQINQF6LHJP43NMH` from the same Wasm hash and passed every check (settle: https://stellar.expert/explorer/testnet/tx/1f688977902311f68c8d4f5869e7ca06695b3c36a6e7aa8d34cbf8c2cbc733ba); both web tests passed against it. Each run of the demo deploys a new contract, so your run prints different ids.
 
 ## Limits
 
