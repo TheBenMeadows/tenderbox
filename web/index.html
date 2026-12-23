@@ -28,7 +28,7 @@
   input, textarea { width: 100%; padding: 7px 8px; font: inherit; color: var(--fg); background: var(--bg);
     border: 1px solid var(--line); border-radius: 4px; }
   input[type=checkbox] { width: auto; margin-right: 6px; }
-  textarea { min-height: 64px; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+  textarea { min-height: 64px; font-family: ui-monospace, Menlo, monospace; font-size: 16px; }
   h3 { font-size: 14px; margin: 16px 0 4px; }
   .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 0 12px; }
   button { margin-top: 12px; margin-right: 8px; padding: 7px 14px; font: inherit; cursor: pointer;
@@ -39,6 +39,9 @@
   td, th { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { color: var(--muted); font-weight: normal; width: 40%; }
   code, .mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; word-break: break-all; }
+  /* Form controls stay at 16px so phones do not zoom in on focus. */
+  input, input.mono, textarea, select { font-size: 16px; }
+  .result { min-height: 1.5em; }
   #log { font-family: ui-monospace, Menlo, monospace; font-size: 12px; white-space: pre-wrap;
     word-break: break-all; color: var(--muted); }
   .bad { color: var(--bad); } .good { color: var(--good); }
@@ -60,6 +63,7 @@
     <button id="connect">Connect Varial (Freighter)</button>
     <button id="load" class="plain">Load auction</button>
     <p class="note" id="who">Not connected.</p>
+    <p class="note result" id="rWallet"></p>
   </section>
 
   <section>
@@ -77,6 +81,7 @@
     </div>
     <button id="deployToken" class="plain">Set up my token</button>
     <button id="trustLot" class="plain">Trust this auction's lot token</button>
+    <p class="note result" id="rTokens"></p>
   </section>
 
   <section>
@@ -103,6 +108,7 @@
     <label for="sAllow"><input type="checkbox" id="sAllow">Approved bidders only</label>
     <p class="note" id="termsMsg">Fill in the lot token to check the terms.</p>
     <button id="create">Open auction</button>
+    <p class="note result" id="rSell"></p>
   </section>
 
   <section>
@@ -111,7 +117,10 @@
     <textarea id="sBidders"></textarea>
     <button id="approve">Approve</button>
     <button id="revoke" class="plain">Revoke</button>
-    <p class="note">Only for an auction opened with "Approved bidders only", during the commit window. A bidder who has already committed cannot be revoked.</p>
+    <button id="checkApproved" class="plain">Check these addresses</button>
+    <p class="note result" id="rApprove"></p>
+    <table id="approvedList"></table>
+    <p class="note">Only for an auction opened with "Approved bidders only", during the commit window. A bidder who has already committed cannot be revoked. The contract keeps no list of approvals, so the table shows, for each address in the box, whether the contract has it approved.</p>
   </section>
 
   <section>
@@ -125,6 +134,7 @@
     <button id="seal">Seal bid and save bid file</button>
     <button id="commit" disabled>Send commit</button>
     <p class="note mono" id="sealed"></p>
+    <p class="note result" id="rCommit"></p>
   </section>
 
   <section>
@@ -132,6 +142,7 @@
     <label for="bidfile">Bid file saved at commit</label>
     <input id="bidfile" type="file" accept="application/json">
     <button id="reveal">Send reveal</button>
+    <p class="note result" id="rReveal"></p>
     <p class="note">If you do not reveal during the reveal window, your bid cannot win and the auction's forfeit share of your deposit is locked for good.</p>
   </section>
 
@@ -141,6 +152,7 @@
     <button id="claimRefund">Claim my refund</button>
     <button id="claimUnits">Claim my units</button>
     <button id="claimSeller" class="plain">Claim as seller</button>
+    <p class="note result" id="rClaim"></p>
     <p class="note">The refund (payment token) and the units (lot token) are claimed separately, so a refund never waits for the issuer to authorize you for the lot token.</p>
   </section>
 
@@ -162,9 +174,12 @@ const $ = (id) => document.getElementById(id);
 let me = null;
 let sealed = null;
 let lotUnit = null;
-// Decimals and symbols of the loaded auction's tokens, read from the tokens.
-let lotTok = { decimals: 7, symbol: "" };
-let payTok = { decimals: 7, symbol: "" };
+let loadedId = null;
+// True while a transaction sent from this page has not finished.
+let busy = false;
+// Decimals, symbols and identities of the loaded auction's tokens.
+let lotTok = { decimals: 7, symbol: "", ident: "" };
+let payTok = { decimals: 7, symbol: "", ident: "" };
 
 $("contract").value = new URLSearchParams(location.search).get("contract") || DEFAULT_CONTRACT;
 
@@ -206,6 +221,7 @@ async function connect() {
   }
   $("who").textContent = "Connected as " + me + " on Testnet.";
   log("connected " + me);
+  return "Connected as " + tb.short(me) + ".";
 }
 
 function row(table, k, v) {
@@ -224,20 +240,20 @@ async function load() {
   const phase = await tb.read(sdk, net, contractId(), "phase", { id });
   const book = await tb.read(sdk, net, contractId(), "book", { id });
   const t = a.terms;
-  [lotTok, payTok] = await Promise.all([tb.tokenInfo(sdk, net, t.lot_token), tb.tokenInfo(sdk, net, t.pay_token)]);
+  [lotTok, payTok] = await Promise.all([info(t.lot_token), info(t.pay_token)]);
   const L = lotTok.symbol || "lot tokens";
   const P = payTok.symbol || "payment tokens";
   const per = tb.fmt(t.lot_unit, lotTok.decimals);
   const perText = per === "1" ? `1 ${L}` : `${per} ${L}`;
   $("qtyLabel").textContent = `Quantity (${L})`;
-  $("priceLabel").textContent = `Price per ${perText} (${P})`;
-  $("depositLabel").textContent = `Deposit (${P})`;
+  $("priceLabel").textContent = `Price per ${perText} (in ${P}, ${payTok.ident})`;
+  $("depositLabel").textContent = `Deposit (${P}, ${payTok.ident})`;
   const v = $("view");
   v.replaceChildren();
   row(v, "Phase", ["taking sealed bids", "revealing bids", "waiting for settlement", "settled"][Number(phase)] ?? String(phase));
   row(v, "Seller", a.seller);
-  row(v, "Lot token", `${L} (${lotTok.decimals} decimals) ${t.lot_token}`);
-  row(v, "Payment token", `${P} (${payTok.decimals} decimals) ${t.pay_token}`);
+  row(v, "Lot token", `${L} (${lotTok.ident}, ${lotTok.decimals} decimals) ${t.lot_token}`);
+  row(v, "Payment token", `${P} (${payTok.ident}, ${payTok.decimals} decimals) ${t.pay_token}`);
   lotUnit = BigInt(t.lot_unit);
   row(v, "Supply", `${tb.fmt(t.supply, lotTok.decimals)} ${L}`);
   row(v, "Prices quoted per", perText);
@@ -290,7 +306,22 @@ async function load() {
       row(v, "Your bid", "none");
     }
   }
+  loadedId = id;
   log("loaded auction " + id);
+  return "Loaded auction " + id + ".";
+}
+
+async function ensureLoaded() {
+  if (loadedId !== auctionId()) await load();
+}
+
+// Parses an amount field and names the field when the text is not an amount.
+function amount(id, label, decimals) {
+  try {
+    return tb.parseAmount($(id).value, decimals);
+  } catch {
+    throw new Error(`${label}: enter a number such as 6 or 2.5, not negative, with at most ${decimals} decimals`);
+  }
 }
 
 function download(name, text) {
@@ -304,10 +335,10 @@ function download(name, text) {
 async function seal() {
   if (!me) throw new Error("connect a wallet first");
   const id = auctionId();
-  if (lotUnit === null) await load();
-  const quantity = tb.parseAmount($("qty").value, lotTok.decimals);
-  const price = tb.parseAmount($("price").value, payTok.decimals);
-  const deposit = tb.parseAmount($("deposit").value, payTok.decimals);
+  await ensureLoaded();
+  const quantity = amount("qty", "Quantity", lotTok.decimals);
+  const price = amount("price", "Price", payTok.decimals);
+  const deposit = amount("deposit", "Deposit", payTok.decimals);
   const need = tb.cost(quantity, price, lotUnit);
   if (need > deposit) throw new Error(`the deposit must be at least ${tb.fmt(need, payTok.decimals)} for this bid`);
   const salt = tb.randomSalt();
@@ -317,22 +348,41 @@ async function seal() {
   download(`tenderbox-bid-${id}-${me.slice(0, 6)}.json`, JSON.stringify(sealed, null, 2));
   $("sealed").textContent = "Commitment " + c + ". Keep the downloaded bid file: you need it to reveal.";
   $("commit").disabled = false;
+  return "Sealed. Keep the downloaded bid file, then press Send commit.";
 }
 
-async function sign(xdr) {
-  const r = await wallet.signTransaction(xdr, { networkPassphrase: net.passphrase, address: me });
-  if (r.error) throw new Error(r.error.message || String(r.error));
-  return r.signedTxXdr;
+// Signs as `who`, the account that was connected when the action started.
+// If the wallet's active account has changed since, it stops instead.
+function signer(who) {
+  return async (xdr) => {
+    if (wallet.getAddress) {
+      const cur = await wallet.getAddress();
+      if (cur && cur.address && cur.address !== who) {
+        throw new Error(`The wallet's active account is now ${tb.short(cur.address)}, but this action started as ${tb.short(who)}. Switch the wallet back, or press Connect to use the new account.`);
+      }
+    }
+    const r = await wallet.signTransaction(xdr, { networkPassphrase: net.passphrase, address: who });
+    if (r.error) throw new Error(r.error.message || String(r.error));
+    return r.signedTxXdr;
+  };
 }
 
-async function call(label, name, v) {
+// Sends a contract call from the connected account, logs it, reloads the
+// auction and returns a short description of the result.
+async function call(label, name, v, describe) {
   if (!me) throw new Error("connect a wallet first");
+  const who = me;
   log(label + "...");
-  const r = await tb.send(sdk, net, contractId(), me, name, v, sign);
+  const r = await tb.send(sdk, net, contractId(), who, name, v, signer(who));
   logTx(label, r.hash);
-  if (r.result !== null && r.result !== undefined) log(label + " returned " + JSON.stringify(r.result, (k, x) => typeof x === "bigint" ? x.toString() : x));
+  const text = describe ? describe(r.result) : null;
+  if (text) log(label + " returned " + text);
   await load();
+  return text ? `${label}: ${text}.` : `${label}: confirmed.`;
 }
+
+const lotAmount = (x) => `${tb.fmt(x, lotTok.decimals)} ${lotTok.symbol}`;
+const payAmount = (x) => `${tb.fmt(x, payTok.decimals)} ${payTok.symbol}`;
 
 async function reveal() {
   const f = $("bidfile").files[0];
@@ -343,38 +393,53 @@ async function reveal() {
   if (bid.id !== auctionId().toString()) throw new Error("this bid file is for auction " + bid.id);
   const check = await tb.commitment(BigInt(bid.id), bid.bidder, BigInt(bid.quantity), BigInt(bid.price), bid.salt);
   if (check !== bid.commitment) throw new Error("the bid file does not match its commitment");
-  await call("reveal", "reveal", { id: BigInt(bid.id), bidder: me, quantity: bid.quantity, price: bid.price, salt: bid.salt });
+  return await call("reveal", "reveal", { id: BigInt(bid.id), bidder: me, quantity: bid.quantity, price: bid.price, salt: bid.salt });
 }
 
 // Reads the sell form into contract terms (base units), with the tokens'
 // decimals read from the token contracts.
 let tokCache = {};
 async function info(id) {
-  if (!tokCache[id]) tokCache[id] = await tb.tokenInfo(sdk, net, id);
+  if (!tokCache[id]) {
+    const [t, ident] = await Promise.all([tb.tokenInfo(sdk, net, id), tb.tokenIdentity(sdk, net, id)]);
+    tokCache[id] = { decimals: t.decimals, symbol: t.symbol.slice(0, 12), ident };
+  }
   return tokCache[id];
 }
+async function token(id, label) {
+  let addr;
+  try {
+    addr = tb.resolveToken(sdk, net, $(id).value);
+  } catch (e) {
+    throw new Error(`${label}: ${e.message}`);
+  }
+  try {
+    return [addr, await info(addr)];
+  } catch (e) {
+    throw new Error(`${label}: ${tb.explain(e)}`);
+  }
+}
 async function readTerms() {
-  const lot = tb.resolveToken(sdk, net, $("sLot").value);
-  const pay = tb.resolveToken(sdk, net, $("sPay").value);
-  const [li, pi] = await Promise.all([info(lot), info(pay)]);
-  const pct = /^\s*\d+(\.\d{1,2})?\s*$/.test($("sForfeit").value) ? Math.round(Number($("sForfeit").value) * 100) : NaN;
-  const whole = (id) => {
+  const [[lot, li], [pay, pi]] = await Promise.all([token("sLot", "Lot token"), token("sPay", "Payment token")]);
+  const f = $("sForfeit").value.trim().replace(/%$/, "").trim();
+  if (!/^\d+(\.\d{1,2})?$/.test(f)) throw new Error("Forfeit: enter a percentage such as 20 or 0.5 (at most two decimals)");
+  const whole = (id, label) => {
     const v = $(id).value.trim();
-    if (!/^\d+$/.test(v)) throw new Error("enter a whole number of ledgers");
+    if (!/^\d+$/.test(v)) throw new Error(`${label}: enter a whole number of ledgers`);
     return Number(v);
   };
   const terms = {
     lot_token: lot,
     pay_token: pay,
-    supply: tb.parseAmount($("sSupply").value, li.decimals),
-    lot_unit: tb.parseAmount($("sUnit").value, li.decimals),
-    reserve: tb.parseAmount($("sReserve").value, pi.decimals),
-    min_quantity: tb.parseAmount($("sMinQty").value, li.decimals),
-    min_deposit: tb.parseAmount($("sMinDeposit").value, pi.decimals),
-    forfeit_bps: pct,
+    supply: amount("sSupply", "Supply", li.decimals),
+    lot_unit: amount("sUnit", "Prices quoted per", li.decimals),
+    reserve: amount("sReserve", "Reserve", pi.decimals),
+    min_quantity: amount("sMinQty", "Smallest quantity", li.decimals),
+    min_deposit: amount("sMinDeposit", "Smallest deposit", pi.decimals),
+    forfeit_bps: Math.round(Number(f) * 100),
     allowlist: $("sAllow").checked,
-    commit_ledgers: whole("sCommit"),
-    reveal_ledgers: whole("sReveal"),
+    commit_ledgers: whole("sCommit", "Commit window"),
+    reveal_ledgers: whole("sReveal", "Reveal window"),
   };
   return { terms, li, pi };
 }
@@ -391,7 +456,7 @@ async function checkSell() {
       return null;
     }
     msg.className = "note good";
-    msg.textContent = `Looks good: ${tb.fmt(terms.supply, li.decimals)} ${li.symbol} for ${pi.symbol}; every deposit must be at least ${tb.fmt(tb.depositFloor(terms), pi.decimals)} ${pi.symbol}; commits for about ${Math.round(terms.commit_ledgers * 5 / 60)} min, reveals for about ${Math.round(terms.reveal_ledgers * 5 / 60)} min.`;
+    msg.textContent = `Looks good: ${tb.fmt(terms.supply, li.decimals)} ${li.symbol} (${li.ident}) for ${pi.symbol} (${pi.ident}); every deposit must be at least ${tb.fmt(tb.depositFloor(terms), pi.decimals)} ${pi.symbol}; commits for about ${Math.round(terms.commit_ledgers * 5 / 60)} min, reveals for about ${Math.round(terms.reveal_ledgers * 5 / 60)} min.`;
     return terms;
   } catch (e) {
     msg.className = "note bad";
@@ -404,12 +469,14 @@ async function create() {
   if (!me) throw new Error("connect a wallet first");
   const terms = await checkSell();
   if (!terms) throw new Error("fix the terms first: " + $("termsMsg").textContent);
+  const who = me;
   log("open auction...");
-  const r = await tb.send(sdk, net, contractId(), me, "create", { seller: me, terms }, sign);
+  const r = await tb.send(sdk, net, contractId(), who, "create", { seller: who, terms }, signer(who));
   logTx("open auction", r.hash);
   $("auctionId").value = String(r.result);
   log("opened auction " + r.result);
   await load();
+  return `Opened auction ${r.result}. Its id is now in the Auction id field.`;
 }
 
 // Seller: deploys the asset contract for CODE:<connected account> if it does
@@ -420,16 +487,21 @@ async function deployToken() {
   if (!/^[A-Za-z0-9]{1,12}$/.test(code)) throw new Error("a token code is 1 to 12 letters or digits");
   const asset = new sdk.Asset(code, me);
   const id = asset.contractId(net.passphrase);
+  const who = me;
+  let text;
   try {
     await tb.tokenInfo(sdk, net, id);
-    log(`${code} already has an asset contract: ${id}`);
+    text = `${code} already has an asset contract: ${id}`;
+    log(text);
   } catch {
     log("set up token...");
-    const r = await tb.sendOp(sdk, net, me, sdk.Operation.createStellarAssetContract({ asset }), sign, true);
+    const r = await tb.sendOp(sdk, net, who, sdk.Operation.createStellarAssetContract({ asset }), signer(who), true);
     logTx("set up token", r.hash);
+    text = `${code} is set up: its asset contract is ${id}`;
   }
-  $("sLot").value = `${code}:${me}`;
+  $("sLot").value = `${code}:${who}`;
   await checkSell();
+  return text + ". It is now the lot token in the sell form.";
 }
 
 // Buyer: adds a trustline for the loaded auction's lot token, so that the
@@ -440,9 +512,11 @@ async function trustLot() {
   const asset = await tb.assetOf(sdk, net, a.terms.lot_token);
   if (!asset || asset.isNative()) throw new Error("this lot token is not a classic asset, so no trustline is needed");
   if (asset.getIssuer() === me) throw new Error("you issue this token, so you need no trustline");
+  const who = me;
   log("trust lot token...");
-  const r = await tb.sendOp(sdk, net, me, sdk.Operation.changeTrust({ asset }), sign);
+  const r = await tb.sendOp(sdk, net, who, sdk.Operation.changeTrust({ asset }), signer(who));
   logTx("trust lot token", r.hash);
+  return `Trustline added for ${asset.getCode()} (issuer ${tb.short(asset.getIssuer())}).`;
 }
 
 function bidders() {
@@ -454,6 +528,31 @@ function bidders() {
   return list;
 }
 
+// Shows, for each address in the box, whether the contract has it approved.
+async function showApproved() {
+  const list = bidders();
+  const id = auctionId();
+  const ok = await Promise.all(list.map((b) => tb.read(sdk, net, contractId(), "approved", { id, bidder: b })));
+  const t = $("approvedList");
+  t.replaceChildren();
+  list.forEach((b, i) => {
+    const r = t.insertRow();
+    const a = r.insertCell();
+    a.className = "mono";
+    a.textContent = b;
+    r.insertCell().textContent = ok[i] ? "approved" : "not approved";
+  });
+  return ok;
+}
+
+async function approveOrRevoke(name) {
+  const list = bidders();
+  const text = await call(name, name, { id: auctionId(), bidders: list });
+  const ok = await showApproved();
+  const n = ok.filter(Boolean).length;
+  return `${text} ${n} of ${list.length} listed addresses are now approved.`;
+}
+
 let sellTimer = null;
 for (const id of ["sLot", "sPay", "sSupply", "sUnit", "sReserve", "sMinQty", "sMinDeposit", "sForfeit", "sCommit", "sReveal", "sAllow"]) {
   $(id).addEventListener("input", () => {
@@ -462,26 +561,75 @@ for (const id of ["sLot", "sPay", "sSupply", "sUnit", "sReserve", "sMinQty", "sM
   });
 }
 
-function on(id, fn) {
+// Every control that starts an action. While a transaction from this page
+// is in flight they are all disabled, so a second click cannot send an
+// overlapping transaction from the same account.
+const ACTIONS = ["connect", "load", "deployToken", "trustLot", "create", "approve", "revoke", "checkApproved",
+  "seal", "commit", "reveal", "settle", "claimRefund", "claimUnits", "claimSeller"];
+
+function setBusy(on, id) {
+  busy = on;
+  for (const a of ACTIONS) $(a).disabled = on || (a === "commit" && !sealed);
+  const b = $(id);
+  if (on) {
+    b.dataset.label = b.textContent;
+    b.textContent = "Working…";
+  } else if (b.dataset.label) {
+    b.textContent = b.dataset.label;
+  }
+}
+
+// Runs an action from a button: one at a time, with the result shown in the
+// line `resultId` next to the button as well as in Activity.
+function on(id, resultId, fn) {
   $(id).addEventListener("click", async () => {
-    try { await fn(); } catch (e) { log(tb.explain(e), "bad"); }
+    if (busy) return;
+    const out = $(resultId);
+    setBusy(true, id);
+    out.className = "note result";
+    out.textContent = "Pending: waiting for the wallet and the network…";
+    try {
+      const text = await fn();
+      out.className = "note result good";
+      out.textContent = text || "Done.";
+    } catch (e) {
+      const m = tb.explain(e);
+      log(m, "bad");
+      out.className = "note result bad";
+      out.textContent = m;
+    } finally {
+      setBusy(false, id);
+    }
   });
 }
 
-on("connect", connect);
-on("load", load);
-on("seal", seal);
-on("commit", () => call("commit", "commit", { id: BigInt(sealed.id), bidder: me, commitment: sealed.commitment, deposit: sealed.deposit }));
-on("reveal", reveal);
-on("settle", () => call("settle", "settle", { id: auctionId() }));
-on("claimRefund", () => call("claim refund", "claim_refund", { id: auctionId(), bidder: me }));
-on("claimUnits", () => call("claim units", "claim_units", { id: auctionId(), bidder: me }));
-on("claimSeller", () => call("claim as seller", "claim_seller", { id: auctionId() }));
-on("create", create);
-on("deployToken", deployToken);
-on("trustLot", trustLot);
-on("approve", () => call("approve", "approve", { id: auctionId(), bidders: bidders() }));
-on("revoke", () => call("revoke", "revoke", { id: auctionId(), bidders: bidders() }));
+on("connect", "rWallet", connect);
+on("load", "rWallet", load);
+on("deployToken", "rTokens", deployToken);
+on("trustLot", "rTokens", trustLot);
+on("create", "rSell", create);
+on("approve", "rApprove", () => approveOrRevoke("approve"));
+on("revoke", "rApprove", () => approveOrRevoke("revoke"));
+on("checkApproved", "rApprove", async () => {
+  const ok = await showApproved();
+  return `${ok.filter(Boolean).length} of ${ok.length} listed addresses are approved.`;
+});
+on("seal", "rCommit", seal);
+on("commit", "rCommit", () => call("commit", "commit", { id: BigInt(sealed.id), bidder: me, commitment: sealed.commitment, deposit: sealed.deposit }));
+on("reveal", "rReveal", reveal);
+on("settle", "rClaim", () => call("settle", "settle", { id: auctionId() }));
+on("claimRefund", "rClaim", async () => {
+  await ensureLoaded();
+  return call("claim refund", "claim_refund", { id: auctionId(), bidder: me }, payAmount);
+});
+on("claimUnits", "rClaim", async () => {
+  await ensureLoaded();
+  return call("claim units", "claim_units", { id: auctionId(), bidder: me }, lotAmount);
+});
+on("claimSeller", "rClaim", async () => {
+  await ensureLoaded();
+  return call("claim as seller", "claim_seller", { id: auctionId() }, (r) => `${lotAmount(r[0])} unsold and ${payAmount(r[1])}`);
+});
 </script>
 </body>
 </html>

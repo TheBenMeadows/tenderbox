@@ -124,7 +124,7 @@ With the Freighter (Varial) extension set to Testnet, everything below happens i
 5. When the commit window has passed (the auction view shows the ledgers), choose the bid file under "2. Reveal" and press "Send reveal".
 6. When the reveal window has passed, anyone can press "Settle". The seller presses "Claim as seller"; the buyer presses "Claim my refund" and "Claim my units".
 
-Every transaction appears in the Activity list with a stellar.expert link, and contract errors are shown by name. The default windows (120 and 60 ledgers) take about 10 and 5 minutes.
+The page runs one action at a time: while a transaction is pending, every action button is disabled and the pressed one reads "Working…", and the outcome (amounts in tokens, or a plain-words error naming the field or the contract error) appears on the line under the buttons as well as in the Activity list, which also has a stellar.expert link for every transaction. "Check these addresses" shows, for each address in the approve box, whether the contract has it approved (the contract keeps no list to read). Next to every token symbol the page says what the token is (native XLM, a classic asset with its issuer, or another contract with its id), because any contract can call itself "XLM". If the wallet's active account changes in the middle of an action, the page stops with a message instead of signing for the other account. The default windows (120 and 60 ledgers) take about 10 and 5 minutes.
 
 ## Web page
 

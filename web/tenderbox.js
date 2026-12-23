@@ -242,6 +242,9 @@ export function explain(e) {
   const m = /Error\(Contract, #(\d+)\)/.exec(text);
   if (m && ERRORS[m[1]]) return `${ERRORS[m[1]][0]}: ${ERRORS[m[1]][1]}`;
   if (/Cannot convert .* to a BigInt/.test(text)) return "Enter whole numbers for ids and amounts.";
+  if (/tx_bad_seq/.test(text)) return "Another transaction from this account was still pending, so the network refused this one. Nothing changed. Wait for the first one to finish, then try again.";
+  if (/not confirmed after 120 s/.test(text)) return text.replace(/^.*?not confirmed after 120 s: ?/, "The network did not confirm the transaction within 2 minutes. It may still land, so open its link in Activity before trying again: ");
+  if (/MissingValue|non-existent|InvalidAction|trying to invoke non-existent/.test(text)) return "There is no contract, or no such token function, at this address on testnet. Check the address; for a classic asset its asset contract must be set up first, and asset codes are case-sensitive.";
   if (/failed on chain/.test(text)) return text + " (the network refused it after simulation, usually because another transaction changed the same contract entries first, for example two auctions opened at the same moment; nothing changed except the fee, so try again)";
   return text;
 }
@@ -354,4 +357,23 @@ export async function assetOf(sdk, net, tokenId) {
   if (name === "native") return sdk.Asset.native();
   const m = /^([A-Za-z0-9]{1,12}):(G[A-Z2-7]{55})$/.exec(name);
   return m ? new sdk.Asset(m[1], m[2]) : null;
+}
+
+// Shortens an address for display: the first 5 and last 4 characters.
+export function short(a) {
+  const t = String(a);
+  return t.length > 12 ? `${t.slice(0, 5)}…${t.slice(-4)}` : t;
+}
+
+// What a token contract is, for display next to its symbol, since any
+// contract can call itself "XLM": the native asset, a classic asset (with its
+// issuer), or some other contract (with its id).
+export async function tokenIdentity(sdk, net, tokenId) {
+  if (tokenId === sdk.Asset.native().contractId(net.passphrase)) return "native XLM";
+  const asset = await assetOf(sdk, net, tokenId).catch(() => null);
+  // Only a real Stellar Asset Contract has the id derived from its asset.
+  if (asset && !asset.isNative() && asset.contractId(net.passphrase) === tokenId) {
+    return `classic asset, issuer ${short(asset.getIssuer())}`;
+  }
+  return `contract ${short(tokenId)}`;
 }
