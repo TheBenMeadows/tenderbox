@@ -1,7 +1,8 @@
-// Drives web/index.html in headless Chromium through a whole auction on
-// testnet: connect, load, seal (bid file download), commit, reveal (bid file
-// upload), settle, claim refund, claim units, plus a named error and a
-// phone-width layout check.
+// Drives web/index.html in headless Chromium through a whole sale on
+// testnet, both sides from the page: the seller opens an auction (with the
+// form's checks), approves and revokes bidders, settles and claims; the
+// buyer seals (bid file download), commits, reveals (bid file upload) and
+// claims; plus named errors and a phone-width layout check.
 //
 //   cd web && npm ci && node test-page.mjs
 //
@@ -58,48 +59,19 @@ async function fund(kp) {
   const r = await fetch(`https://friendbot.stellar.org/?addr=${kp.publicKey()}`);
   if (!r.ok) throw new Error("friendbot: " + r.status);
 }
-async function submit(kp, op, soroban) {
-  const acc = await rpc.getAccount(kp.publicKey());
-  let tx = new sdk.TransactionBuilder(acc, { fee: "1000000", networkPassphrase: net.passphrase }).addOperation(op).setTimeout(120).build();
-  if (soroban) tx = await tb.retry(() => rpc.prepareTransaction(tx));
-  tx.sign(kp);
-  const sent = await rpc.sendTransaction(tx);
-  for (let i = 0; i < 60; i++) {
-    const got = await tb.retry(() => rpc.getTransaction(sent.hash));
-    if (got.status === "SUCCESS") return got;
-    if (got.status === "FAILED") throw new Error("failed: " + sent.hash);
-    await new Promise((r) => setTimeout(r, 2000));
-  }
-  throw new Error("timeout " + sent.hash);
-}
 const ledger = async () => (await tb.retry(() => rpc.getLatestLedger())).sequence;
 async function waitPast(target) {
   while ((await ledger()) <= target) await new Promise((r) => setTimeout(r, 4000));
 }
 
-// Setup in Node: a seller with a test asset and a short auction.
+// Setup in Node: only two friendbot-funded accounts. The token, the
+// trustline and the auction are all made from the page.
 const seller = sdk.Keypair.random();
 const buyer = sdk.Keypair.random();
 await fund(seller);
 await fund(buyer);
-const asset = new sdk.Asset("PAGE", seller.publicKey());
-await submit(buyer, sdk.Operation.changeTrust({ asset }), false);
-await submit(seller, sdk.Operation.createStellarAssetContract({ asset }), true);
-const client = await sdk.contract.Client.from({
-  contractId: contract, rpcUrl: net.rpcUrl, networkPassphrase: net.passphrase, publicKey: seller.publicKey(),
-  ...sdk.contract.basicNodeSigner(seller, net.passphrase),
-});
-const created = await (await tb.retry(() => client.create({
-  seller: seller.publicKey(),
-  terms: {
-    lot_token: asset.contractId(net.passphrase), pay_token: sdk.Asset.native().contractId(net.passphrase),
-    supply: 10n * UNIT, lot_unit: UNIT, reserve: 9_700_000n, min_quantity: UNIT, min_deposit: UNIT,
-    forfeit_bps: 100, allowlist: false, commit_ledgers: 18, reveal_ledgers: 14,
-  },
-}))).signAndSend();
-const id = created.result.unwrap();
-const auction = await tb.read(sdk, net, contract, "auction", { id });
-console.log("auction", String(id), "buyer", buyer.publicKey());
+const stranger = sdk.Keypair.random().publicKey();
+console.log("seller", seller.publicKey(), "buyer", buyer.publicKey());
 
 const browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
 const context = await browser.newContext({ acceptDownloads: true });
@@ -107,19 +79,26 @@ const page = await context.newPage();
 const errors = [];
 page.on("pageerror", (e) => errors.push(String(e)));
 // The stand-in wallet: same method names and return shapes as the Varial SDK.
-await page.exposeFunction("__signWithTestKey", async (xdr) => {
+// It holds two accounts; the test switches between them as a person would in
+// the wallet, and it signs with the key of the account the page asks for.
+const keys = { [seller.publicKey()]: seller, [buyer.publicKey()]: buyer };
+await page.exposeFunction("__signWithTestKey", async (xdr, address) => {
   const t = sdk.TransactionBuilder.fromXDR(xdr, net.passphrase);
-  t.sign(buyer);
+  t.sign(keys[address]);
   return t.toXDR();
 });
-await page.addInitScript(({ address, passphrase }) => {
+await page.addInitScript(({ first, passphrase }) => {
+  window.__account = first;
   window.freighterApi = {
     isConnected: async () => ({ isConnected: true }),
-    requestAccess: async () => ({ address }),
+    requestAccess: async () => ({ address: window.__account }),
     getNetwork: async () => ({ network: "TESTNET", networkPassphrase: passphrase }),
-    signTransaction: async (xdr) => ({ signedTxXdr: await window.__signWithTestKey(xdr), signerAddress: address }),
+    signTransaction: async (xdr, opts) => ({
+      signedTxXdr: await window.__signWithTestKey(xdr, (opts && opts.address) || window.__account),
+      signerAddress: window.__account,
+    }),
   };
-}, { address: buyer.publicKey(), passphrase: net.passphrase });
+}, { first: seller.publicKey(), passphrase: net.passphrase });
 await page.route(/varial-sdk/, (route) => route.abort());
 
 await page.goto(`${base}?contract=${contract}`);
@@ -139,65 +118,123 @@ async function waitLog(re, ms = 150000, since = 0) {
   return await lastLog();
 }
 const logCount = () => page.locator("#log div").count();
+async function act(button, re, label) {
+  const n = await logCount();
+  await page.click(button);
+  const line = await waitLog(re, 150000, n);
+  check(label, re.test(line), line);
+  return line;
+}
+async function become(kp) {
+  await page.evaluate((a) => { window.__account = a; }, kp.publicKey());
+  await page.click("#connect");
+  await page.waitForFunction((a) => document.getElementById("who").textContent.includes(a), kp.publicKey());
+}
+async function termsMsg(re) {
+  await page.waitForFunction((src) => new RegExp(src).test(document.getElementById("termsMsg").textContent), re.source, { timeout: 30000 });
+  return page.locator("#termsMsg").textContent();
+}
 
 // A named error.
 await page.fill("#auctionId", "999999");
-let n = await logCount();
-await page.click("#load");
-check("an unknown auction shows a named error", /NoAuction: There is no auction/.test(await waitLog(/NoAuction/, 30000, n)), await lastLog());
+await act("#load", /NoAuction: There is no auction/, "an unknown auction shows a named error");
 
-await page.fill("#auctionId", String(id));
-await page.click("#connect");
-await page.waitForFunction(() => /on Testnet/.test(document.getElementById("who").textContent));
-check("connect shows the account on Testnet", true);
-await page.click("#load");
-await page.waitForFunction(() => document.querySelectorAll("#view tr").length > 10);
+// The seller opens an auction from the page.
+await become(seller);
+check("connect shows the account on Testnet", /on Testnet/.test(await page.locator("#who").textContent()));
+await page.fill("#tCode", "PAGE");
+await act("#deployToken", /set up token: [0-9a-f]{64}/, "the seller sets up its token from the page");
+check("the token is put into the sell form", (await page.inputValue("#sLot")) === `PAGE:${seller.publicKey()}`);
+await act("#deployToken", /already has an asset contract/, "setting it up again says it already exists");
+await page.fill("#sPay", "native");
+await page.fill("#sSupply", "10");
+await page.fill("#sUnit", "1");
+await page.fill("#sMinQty", "1");
+await page.fill("#sMinDeposit", "1");
+await page.fill("#sForfeit", "1");
+await page.fill("#sCommit", "40");
+await page.fill("#sReveal", "16");
+await page.fill("#sReserve", "0");
+check("the form refuses a reserve of 0 in plain words", /reserve must be more than zero/.test(await termsMsg(/reserve must/)));
+await page.fill("#sReserve", "0.97");
+await page.fill("#sMinQty", "0.05");
+check("the form refuses a smallest quantity below 1/99 of the supply", /at least 1\/99 of the supply, 0\.1010102/.test(await termsMsg(/1\/99/)));
+await page.fill("#sMinQty", "1");
+await page.fill("#sForfeit", "0");
+check("the form refuses a forfeit of 0", /forfeit must be between/.test(await termsMsg(/forfeit must/)));
+await page.fill("#sForfeit", "1");
+await page.check("#sAllow");
+check("the form accepts the corrected terms and states the deposit floor", /Looks good: 10 PAGE for XLM; every deposit must be at least 1 XLM/.test(await termsMsg(/Looks good/)));
+const opened = await act("#create", /opened auction \d+/, "the seller opens the auction from the page");
+const id = BigInt(/opened auction (\d+)/.exec(opened)[1]);
+check("the auction id field now holds the new auction", (await page.inputValue("#auctionId")) === String(id));
+const auction = await tb.read(sdk, net, contract, "auction", { id });
+check("the auction on chain has the page's terms", auction.terms.reserve === 9_700_000n && auction.terms.supply === 10n * UNIT && auction.terms.allowlist === true && auction.terms.forfeit_bps === 100);
+
+await page.fill("#sBidders", `${buyer.publicKey()}\n${stranger}`);
+await act("#approve", /approve: [0-9a-f]{64}/, "the seller approves two bidders from the page");
+await page.fill("#sBidders", stranger);
+await act("#revoke", /revoke: [0-9a-f]{64}/, "the seller revokes one of them");
+const approved = await Promise.all([buyer.publicKey(), stranger].map((x) => tb.read(sdk, net, contract, "approved", { id, bidder: x })));
+check("after approve and revoke only the buyer is approved", approved[0] === true && approved[1] === false);
+await page.fill("#sBidders", "not-an-address");
+await act("#approve", /not an address/, "a malformed address is refused before sending");
+
+// The buyer bids.
+await become(buyer);
+await act("#trustLot", /trust lot token: [0-9a-f]{64}/, "the buyer adds a trustline for the lot token from the page");
+await act("#load", /loaded auction/, "the buyer loads the auction");
 const viewText = await page.locator("#view").textContent();
-check("load shows the reserve in XLM, read from the token", viewText.includes("0.97 XLM"), viewText.slice(0, 200));
+check("the buyer sees that it is approved", viewText.includes("You are approvedyes"), viewText.slice(-200));
+check("load shows the reserve in XLM, read from the token", viewText.includes("0.97 XLM"));
 check("load shows the lot token's symbol and decimals", viewText.includes("PAGE (7 decimals)"));
 check("the price label names both tokens", (await page.locator("#priceLabel").textContent()) === "Price per 1 PAGE (XLM)");
 
 await page.fill("#qty", "2");
 await page.fill("#price", "0.985");
 await page.fill("#deposit", "1");
-n = await logCount();
-await page.click("#seal");
-check("a deposit below the cost is refused before sending", /at least 1\.97/.test(await waitLog(/at least/, 10000, n)), await lastLog());
+await act("#seal", /at least 1\.97/, "a deposit below the cost is refused before sending");
 await page.fill("#deposit", "10");
 const [download] = await Promise.all([page.waitForEvent("download"), page.click("#seal")]);
 const bidFile = join(await mkdtemp(join(tmpdir(), "tb-bid-")), "bid.json");
 await download.saveAs(bidFile);
 const bid = JSON.parse(await readFile(bidFile, "utf8"));
 check("the bid file holds the commitment and salt", bid.commitment.length === 64 && bid.salt.length === 64 && bid.contract === contract);
-n = await logCount();
-await page.click("#commit");
-check("commit is sent from the page", /commit: [0-9a-f]{64}/.test(await waitLog(/commit: [0-9a-f]{64}/, 150000, n)), await lastLog());
+await act("#commit", /commit: [0-9a-f]{64}/, "commit is sent from the page");
+
+// The seller cannot revoke a bidder who has committed.
+await become(seller);
+await page.fill("#sBidders", buyer.publicKey());
+await act("#revoke", /AlreadyBid:/, "revoking a bidder who committed shows AlreadyBid");
 
 await waitPast(auction.commit_end);
+await become(buyer);
 await page.setInputFiles("#bidfile", bidFile);
-n = await logCount();
-await page.click("#reveal");
-check("reveal is sent from the page with the bid file", /reveal: [0-9a-f]{64}/.test(await waitLog(/reveal: [0-9a-f]{64}/, 150000, n)), await lastLog());
+await act("#reveal", /reveal: [0-9a-f]{64}/, "reveal is sent from the page with the bid file");
 
 await waitPast(auction.reveal_end);
-n = await logCount();
-await page.click("#settle");
-check("settle is sent from the page", /settle: [0-9a-f]{64}/.test(await waitLog(/settle: [0-9a-f]{64}/, 150000, n)), await lastLog());
-n = await logCount();
-await page.click("#claimRefund");
-let line = await waitLog(/claim refund returned/, 150000, n);
+await become(seller);
+await act("#settle", /settle: [0-9a-f]{64}/, "the seller settles from the page");
+await page.waitForFunction(() => /settled/.test(document.getElementById("view").textContent));
+const sv = (await page.locator("#view").textContent()).replace(/\s+/g, " ");
+check("the seller's view shows one bid committed and revealed", sv.includes("Bids committed1") && sv.includes("Bids revealed1"), sv.slice(0, 300));
+check("the seller's view shows what the auction still owes", sv.includes("This auction still owes10 XLM and 10 PAGE"), sv);
+const bookText = await page.locator("#book").textContent();
+check("the book table lists the buyer's 2 PAGE won", bookText.includes(buyer.publicKey()) && /Won/.test(bookText), bookText);
+let line = await act("#claimSeller", /claim as seller returned/, "the seller claims from the page");
+check("the seller gets 8 unsold PAGE and 1.94 XLM", line.includes('["80000000","19400000"]'), line);
+
+await become(buyer);
+line = await act("#claimRefund", /claim refund returned/, "the buyer claims the refund");
 check("claim refund returns 8.06 XLM", line.includes('"80600000"'), line);
-n = await logCount();
-await page.click("#claimUnits");
-line = await waitLog(/claim units returned/, 150000, n);
+line = await act("#claimUnits", /claim units returned/, "the buyer claims the units");
 check("claim units returns 2 PAGE", line.includes('"20000000"'), line);
-n = await logCount();
-await page.click("#claimUnits");
-line = await waitLog(/Claimed:/, 30000, n);
-check("a second claim shows the Claimed error", /Claimed: This has already been claimed/.test(line), line);
+await act("#claimUnits", /Claimed: This has already been claimed/, "a second claim shows the Claimed error");
 const acct = await (await fetch(`https://horizon-testnet.stellar.org/accounts/${buyer.publicKey()}`)).json();
 const held = acct.balances.find((x) => x.asset_code === "PAGE");
 check("the buyer's account holds 2 PAGE", held && held.balance === "2.0000000", held && held.balance);
+const end = await tb.read(sdk, net, contract, "auction", { id });
+check("the auction owes nothing at the end", end.owed_pay === 0n && end.owed_lot === 0n);
 
 await page.setViewportSize({ width: 375, height: 740 });
 const wide = await page.evaluate(() => document.documentElement.scrollWidth);

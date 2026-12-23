@@ -94,6 +94,43 @@ if (contract) {
     const local = await tb.commitment(v.id, v.bidder, v.quantity, v.price, v.salt);
     check(`contract commitment view agrees (case ${i + 1})`, onChain === local, local);
   }
+
+  // The page's terms check refuses exactly what the contract's create
+  // refuses, with the same error. Each case is simulated against the
+  // contract (nothing is sent).
+  const base = {
+    lot_token: a.terms.lot_token, pay_token: a.terms.pay_token, supply: 1000n * tb.UNIT, lot_unit: tb.UNIT,
+    reserve: tb.parseAmount("0.5"), min_quantity: 100n * tb.UNIT, min_deposit: tb.UNIT, forfeit_bps: 2000,
+    allowlist: false, commit_ledgers: 120, reveal_ledgers: 60,
+  };
+  check("the page accepts the default sell terms", tb.checkTerms(base) === null);
+  const cases = {
+    "supply 0": { supply: 0n },
+    "lot unit 0": { lot_unit: 0n },
+    "reserve 0": { reserve: 0n },
+    "smallest quantity above the supply": { min_quantity: 1001n * tb.UNIT },
+    "smallest quantity below 1/99 of the supply": { min_quantity: 10n * tb.UNIT },
+    "smallest deposit 0": { min_deposit: 0n },
+    "forfeit 0": { forfeit_bps: 0 },
+    "forfeit above 100%": { forfeit_bps: 10_001 },
+    "commit window 0": { commit_ledgers: 0 },
+    "reveal window too long": { reveal_ledgers: 1_000_001 },
+    "same token twice": { pay_token: a.terms.lot_token },
+    "smallest bid's cost does not fit": { reserve: (1n << 126n), lot_unit: 1n, min_quantity: 100n * tb.UNIT },
+  };
+  const seller = sdk.Keypair.random().publicKey();
+  for (const [name, change] of Object.entries(cases)) {
+    const terms = { ...base, ...change };
+    const page = tb.checkTerms(terms);
+    let chain = "accepted";
+    try {
+      await tb.read(sdk, net, contract, "create", { seller, terms });
+    } catch (e) {
+      const m = /Error\(Contract, #(\d+)\)/.exec(String(e.message || e));
+      chain = m ? Number(m[1]) : "other error";
+    }
+    check(`terms check matches the contract: ${name}`, page !== null && page.code === chain, `page ${page && page.code} (${page && page.text}), contract ${chain}`);
+  }
 } else {
   console.log("skip  read-only testnet calls (pass a contract id)");
 }

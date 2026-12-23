@@ -88,6 +88,11 @@ export function args(sdk, name, v) {
       return [u64(v.id), addr(v.bidder), bytes(v.commitment), i128(v.deposit)];
     case "reveal":
       return [u64(v.id), addr(v.bidder), i128(v.quantity), i128(v.price), bytes(v.salt)];
+    case "create":
+      return [addr(v.seller), termsScVal(sdk, v.terms)];
+    case "approve":
+    case "revoke":
+      return [u64(v.id), sdk.xdr.ScVal.scvVec(v.bidders.map((b) => new Address(b).toScVal()))];
     case "commitment":
       return [u64(v.id), addr(v.bidder), i128(v.quantity), i128(v.price), bytes(v.salt)];
     case "count":
@@ -237,5 +242,116 @@ export function explain(e) {
   const m = /Error\(Contract, #(\d+)\)/.exec(text);
   if (m && ERRORS[m[1]]) return `${ERRORS[m[1]][0]}: ${ERRORS[m[1]][1]}`;
   if (/Cannot convert .* to a BigInt/.test(text)) return "Enter whole numbers for ids and amounts.";
+  if (/failed on chain/.test(text)) return text + " (the network refused it after simulation, usually because another transaction changed the same contract entries first, for example two auctions opened at the same moment; nothing changed except the fee, so try again)";
   return text;
+}
+
+// The contract's Terms struct as a Soroban map (keys in sorted order).
+export function termsScVal(sdk, t) {
+  const { xdr, nativeToScVal, Address } = sdk;
+  const i128 = (x) => nativeToScVal(BigInt(x), { type: "i128" });
+  const u32 = (x) => nativeToScVal(Number(x), { type: "u32" });
+  const fields = {
+    allowlist: xdr.ScVal.scvBool(Boolean(t.allowlist)),
+    commit_ledgers: u32(t.commit_ledgers),
+    forfeit_bps: u32(t.forfeit_bps),
+    lot_token: new Address(t.lot_token).toScVal(),
+    lot_unit: i128(t.lot_unit),
+    min_deposit: i128(t.min_deposit),
+    min_quantity: i128(t.min_quantity),
+    pay_token: new Address(t.pay_token).toScVal(),
+    reserve: i128(t.reserve),
+    reveal_ledgers: u32(t.reveal_ledgers),
+    supply: i128(t.supply),
+  };
+  return xdr.ScVal.scvMap(Object.keys(fields).sort().map((k) => new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol(k), val: fields[k] })));
+}
+
+// Turns what a seller types into a token contract id: a contract id (C...),
+// "native" or "XLM" for native XLM, or CODE:ISSUER for a classic asset.
+export function resolveToken(sdk, net, text) {
+  const t = String(text).trim();
+  if (/^C[A-Z2-7]{55}$/.test(t)) return t;
+  if (/^(native|xlm)$/i.test(t)) return sdk.Asset.native().contractId(net.passphrase);
+  const m = /^([A-Za-z0-9]{1,12}):(G[A-Z2-7]{55})$/.exec(t);
+  if (m) return new sdk.Asset(m[1], m[2]).contractId(net.passphrase);
+  throw new Error("enter a token contract id (C...), native, or CODE:ISSUER");
+}
+
+const I128_MAX = (1n << 127n) - 1n;
+export const BOOK_MAX = 100n;
+export const MAX_WINDOW = 1_000_000;
+export const CLAIM_GRACE = 120_960;
+
+// The checks the contract's create makes, in the same order, with the same
+// error codes, worded for a seller. `t` holds base units; `dec` gives the two
+// tokens' decimals for the messages. Returns null when create would accept the
+// terms, or { code, name, field, text } for the first problem.
+export function checkTerms(t, dec = { lot: 7, pay: 7 }, maxTtl = 3_110_400) {
+  const L = (x) => fmt(x, dec.lot);
+  const P = (x) => fmt(x, dec.pay);
+  const no = (code, field, text) => ({ code, name: ERRORS[code][0], field, text });
+  const supply = BigInt(t.supply), unit = BigInt(t.lot_unit), reserve = BigInt(t.reserve);
+  const minQ = BigInt(t.min_quantity), minDep = BigInt(t.min_deposit);
+  const bps = Number(t.forfeit_bps), cw = Number(t.commit_ledgers), rw = Number(t.reveal_ledgers);
+  if (supply < 1n) return no(2, "supply", "The supply must be more than zero.");
+  if (unit < 1n) return no(27, "lotUnit", "The lot unit (how much one quoted price buys) must be more than zero.");
+  if (reserve < 1n) return no(3, "reserve", "The reserve must be more than zero, so that units are never given away.");
+  if (minQ < 1n || minQ > supply) return no(13, "minQty", `The smallest quantity must be more than zero and at most the supply (${L(supply)}).`);
+  if (minQ * (BOOK_MAX - 1n) < supply) {
+    const need = (supply + BOOK_MAX - 2n) / (BOOK_MAX - 1n);
+    return no(13, "minQty", `The smallest quantity must be at least 1/99 of the supply, ${L(need)}, so that settlement stays bounded.`);
+  }
+  if (minDep < 1n) return no(26, "minDeposit", "The smallest deposit must be more than zero.");
+  if (!(bps >= 1 && bps <= 10_000)) return no(20, "forfeit", "The forfeit must be between 0.01% and 100% of a sealed bid's deposit.");
+  if (!(cw >= 1 && rw >= 1 && cw <= MAX_WINDOW && rw <= MAX_WINDOW)) return no(4, "windows", `Each window must be between 1 and ${MAX_WINDOW.toLocaleString("en-US")} ledgers.`);
+  if (cw + rw + CLAIM_GRACE > maxTtl) return no(4, "windows", `The two windows together must be at most ${(maxTtl - CLAIM_GRACE).toLocaleString("en-US")} ledgers, so that every entry can stay live through the claims.`);
+  if (t.lot_token === t.pay_token) return no(5, "payToken", "The lot token and the payment token must be different.");
+  if (cost(minQ, reserve, unit) > I128_MAX) return no(3, "reserve", "The reserve is so large that the smallest bid's cost does not fit in a token amount.");
+  return null;
+}
+
+// The deposit floor the contract will set: max(min_deposit, cost(min_quantity, reserve)).
+export function depositFloor(t) {
+  const c = cost(t.min_quantity, t.reserve, t.lot_unit);
+  return BigInt(t.min_deposit) > c ? BigInt(t.min_deposit) : c;
+}
+
+// Sends one plain Stellar operation (not a contract call) the same way as
+// `send`, for the page's token helpers. Soroban operations, such as deploying
+// an asset contract, are prepared (simulated) first.
+export async function sendOp(sdk, net, source, op, sign, soroban = false) {
+  const rpc = server(sdk, net);
+  const account = await retry(() => rpc.getAccount(source));
+  let tx = new sdk.TransactionBuilder(account, { fee: "1000000", networkPassphrase: net.passphrase })
+    .addOperation(op)
+    .setTimeout(120)
+    .build();
+  if (soroban) tx = await retry(() => rpc.prepareTransaction(tx));
+  const signed = sdk.TransactionBuilder.fromXDR(await sign(tx.toXDR()), net.passphrase);
+  const sent = await retry(() => rpc.sendTransaction(signed));
+  if (sent.status === "ERROR") throw new Error("rejected: " + JSON.stringify(sent.errorResult));
+  for (let i = 0; i < 60; i++) {
+    const got = await retry(() => rpc.getTransaction(sent.hash));
+    if (got.status === "SUCCESS") return { hash: sent.hash };
+    if (got.status === "FAILED") throw new Error("failed on chain: " + sent.hash);
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  throw new Error("not confirmed after 120 s: " + sent.hash);
+}
+
+// The classic asset behind a Stellar Asset Contract, read from its name
+// ("CODE:ISSUER" or "native"), or null for any other token.
+export async function assetOf(sdk, net, tokenId) {
+  const src = new sdk.Account(sdk.Keypair.random().publicKey(), "0");
+  const tx = new sdk.TransactionBuilder(src, { fee: "100", networkPassphrase: net.passphrase })
+    .addOperation(new sdk.Contract(tokenId).call("name"))
+    .setTimeout(30)
+    .build();
+  const sim = await retry(() => server(sdk, net).simulateTransaction(tx));
+  if (sdk.rpc.Api.isSimulationError(sim)) return null;
+  const name = String(sdk.scValToNative(sim.result.retval));
+  if (name === "native") return sdk.Asset.native();
+  const m = /^([A-Za-z0-9]{1,12}):(G[A-Z2-7]{55})$/.exec(name);
+  return m ? new sdk.Asset(m[1], m[2]) : null;
 }
