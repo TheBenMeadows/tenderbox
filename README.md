@@ -209,7 +209,7 @@ Run of `scripts/testnet-demo.sh` on 2026-12-23 (03:31 UTC). Every check printed 
 
 State of the contract after the run: auction 1 is settled and fully claimed (it owes 0 TBILL and 0 TUSD; the contract holds exactly erin's 5,000 TUSD, locked). Auction 2 is open, taking commits through ledger 6,794,719 (about 23 days from the run), and is the only other auction on the contract, so the contract owes exactly its 1,000 TNOTE escrow and nothing else. Anyone who commits to auction 2 from the web page changes these numbers; the demo itself never opens a third auction here, and none of the headless tests were run against this contract except the read-only `test.mjs`.
 
-CLEAN_PLACEHOLDER
+A second run, from a clean clone of this repository with fresh friendbot identities, deployed contract `CAGAOJKPYEDUBL5KTRHRK6MS2FJ2KVMUJ4X4TWFH47AMBNFEONZEKJLZ` from the same Wasm hash and passed every check (settle: https://stellar.expert/explorer/testnet/tx/0579640edf00279e3e0a497eee543dfa0905a0ae0e7c7545e0dc713fa19cdb18). The headless write-path and page tests ran against that second contract, which therefore holds a few more small auctions; the contract above was left as described.
 
 ## Limits
 
