@@ -61,10 +61,8 @@ Sealed-bid auctions on Soroban are common, so to be precise about what this one 
 
 ## How to run
 
-The clone URL below is a placeholder until the repository is published:
-
 ```
-git clone https://github.com/TheBenMeadows/tenderbox    # PLACEHOLDER: replace with the published URL
+git clone https://github.com/TheBenMeadows/tenderbox
 cd tenderbox
 ```
 
@@ -127,7 +125,7 @@ python3 -m http.server 8000 --directory web
 
 Then open http://localhost:8000/?contract=CONTRACT_ID with the Varial or Freighter extension installed and set to Testnet, and the account funded on testnet. Without `?contract=`, the page uses the contract from the run below; set the auction id to 2 to see the open auction.
 
-GitHub Pages: the page can be served from the repository as it is. In the repository's Settings, Pages, choose "Deploy from a branch", branch `main`, folder `/ (root)`; the page is then at `https://<owner>.github.io/<repository>/web/`. The repository includes an empty `.nojekyll` so the files are served as they are. Nothing has been enabled.
+Hosted copy: https://thebenmeadows.github.io/tenderbox/web/ (GitHub Pages, served from this repository's `main` branch as it is; the empty `.nojekyll` keeps the files unprocessed). It opens on the testnet contract listed below.
 
 Headless checks of the page's code (the same `web/tenderbox.js` module the page uses):
 
