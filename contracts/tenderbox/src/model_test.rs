@@ -541,3 +541,30 @@ proptest! {
         }
     }
 }
+
+// The contract's 256-bit cost against the Soroban host's own I256 arithmetic,
+// on inputs from the whole i128 range.
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 2_000, ..ProptestConfig::default() })]
+    #[test]
+    fn cost_matches_host_256_bit_arithmetic(
+        q in prop_oneof![0i128..=1_000_000, 0i128..=i128::MAX],
+        p in prop_oneof![0i128..=1_000_000, 0i128..=i128::MAX],
+        unit in prop_oneof![
+            prop::sample::select(std::vec![1i128, 3, 10_000_000, 1_000_000_000_000_000_000, i128::MAX]),
+            1i128..=i128::MAX,
+        ],
+    ) {
+        use soroban_sdk::{Env, I256};
+        let env = Env::default();
+        let x = I256::from_i128(&env, q).mul(&I256::from_i128(&env, p));
+        let d = I256::from_i128(&env, unit);
+        let zero = I256::from_i128(&env, 0);
+        let one = I256::from_i128(&env, 1);
+        let mut c = x.div(&d);
+        if x.rem_euclid(&d) != zero {
+            c = c.add(&one);
+        }
+        prop_assert_eq!(crate::cost(q, p, unit), c.to_i128());
+    }
+}

@@ -27,6 +27,7 @@ const addr = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7";
 const got = await tb.commitment(7n, addr, 3n, 1250000n, "ab".repeat(32));
 check("commitment matches the fixed vector", got === VECTOR, got);
 check("amount parsing", tb.parseAmount("2.5") === 25000000n && tb.fmt(25000000n) === "2.5");
+check("18-decimal amounts", tb.parseAmount("0.985", 18) === 985000000000000000n && tb.fmt(1500000000000000000n, 18) === "1.5");
 check("random salts are 32 bytes", /^[0-9a-f]{64}$/.test(tb.randomSalt()));
 
 // The page's own script must at least parse.
@@ -74,6 +75,9 @@ if (contract) {
   check("count", typeof count === "bigint" && count >= 1n, String(count));
   const a = await tb.read(sdk, net, contract, "auction", { id: 1n });
   check("auction 1 decodes", typeof a.terms.supply === "bigint" && a.seller.startsWith("G"), `seller ${a.seller}`);
+  const lotInfo = await tb.tokenInfo(sdk, net, a.terms.lot_token);
+  const payInfo = await tb.tokenInfo(sdk, net, a.terms.pay_token);
+  check("token decimals and symbols read from the tokens", Number.isInteger(lotInfo.decimals) && Number.isInteger(payInfo.decimals), `${lotInfo.symbol} ${lotInfo.decimals}, ${payInfo.symbol} ${payInfo.decimals}`);
   const book = await tb.read(sdk, net, contract, "book", { id: 1n });
   check("book decodes", Array.isArray(book), `${book.length} entries`);
   const phase = await tb.read(sdk, net, contract, "phase", { id: 1n });

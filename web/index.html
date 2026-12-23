@@ -67,9 +67,9 @@
   <section>
     <h2>1. Commit a sealed bid</h2>
     <div class="row">
-      <div><label for="qty">Quantity (lot tokens)</label><input id="qty" value="100"></div>
-      <div><label for="price">Price per lot token (payment tokens, e.g. 0.985)</label><input id="price" value="0.985" inputmode="decimal"></div>
-      <div><label for="deposit">Deposit (payment tokens)</label><input id="deposit" value="100"></div>
+      <div><label for="qty" id="qtyLabel">Quantity (lot tokens)</label><input id="qty" value="100"></div>
+      <div><label for="price" id="priceLabel">Price per lot token (payment tokens, e.g. 0.985)</label><input id="price" value="0.985" inputmode="decimal"></div>
+      <div><label for="deposit" id="depositLabel">Deposit (payment tokens)</label><input id="deposit" value="100"></div>
     </div>
     <p class="note">The deposit must cover the bid's cost, quantity times price rounded up to the payment token's smallest unit. Deposit more to hide the size of your bid. The commitment and the random salt are made in this page; nothing about your bid leaves the browser until you reveal.</p>
     <button id="seal">Seal bid and save bid file</button>
@@ -104,7 +104,7 @@
 import * as tb from "./tenderbox.js";
 
 // Deployed by scripts/testnet-demo.sh; replace with your own contract id.
-const DEFAULT_CONTRACT = "CBXQLWCGS4LEYX5KFUASXYCRRDINM32MAF6KTAQQ27KAIPR3SOOI5KF5";
+const DEFAULT_CONTRACT = "CBGZVCDLDZCRBVADPTENRPNG5E2EU7GJT7ILDFN7RRV2LATV22OI3UH5";
 const sdk = window.StellarSdk;
 const wallet = window.freighterApi;
 const net = tb.TESTNET;
@@ -112,6 +112,9 @@ const $ = (id) => document.getElementById(id);
 let me = null;
 let sealed = null;
 let lotUnit = null;
+// Decimals and symbols of the loaded auction's tokens, read from the tokens.
+let lotTok = { decimals: 7, symbol: "" };
+let payTok = { decimals: 7, symbol: "" };
 
 $("contract").value = new URLSearchParams(location.search).get("contract") || DEFAULT_CONTRACT;
 
@@ -171,18 +174,26 @@ async function load() {
   const phase = await tb.read(sdk, net, contractId(), "phase", { id });
   const book = await tb.read(sdk, net, contractId(), "book", { id });
   const t = a.terms;
+  [lotTok, payTok] = await Promise.all([tb.tokenInfo(sdk, net, t.lot_token), tb.tokenInfo(sdk, net, t.pay_token)]);
+  const L = lotTok.symbol || "lot tokens";
+  const P = payTok.symbol || "payment tokens";
+  const per = tb.fmt(t.lot_unit, lotTok.decimals);
+  const perText = per === "1" ? `1 ${L}` : `${per} ${L}`;
+  $("qtyLabel").textContent = `Quantity (${L})`;
+  $("priceLabel").textContent = `Price per ${perText} (${P})`;
+  $("depositLabel").textContent = `Deposit (${P})`;
   const v = $("view");
   v.replaceChildren();
   row(v, "Phase", ["taking sealed bids", "revealing bids", "waiting for settlement", "settled"][Number(phase)] ?? String(phase));
   row(v, "Seller", a.seller);
-  row(v, "Lot token", t.lot_token);
-  row(v, "Payment token", t.pay_token);
+  row(v, "Lot token", `${L} (${lotTok.decimals} decimals) ${t.lot_token}`);
+  row(v, "Payment token", `${P} (${payTok.decimals} decimals) ${t.pay_token}`);
   lotUnit = BigInt(t.lot_unit);
-  row(v, "Supply", tb.fmt(t.supply) + " lot tokens");
-  row(v, "Prices quoted per", lotUnit === tb.UNIT ? "1 lot token" : `${t.lot_unit} lot base units`);
-  row(v, "Reserve", tb.fmt(t.reserve) + " payment tokens");
-  row(v, "Smallest quantity", tb.fmt(t.min_quantity) + " lot tokens");
-  row(v, "Smallest deposit", tb.fmt(a.deposit_floor) + " payment tokens");
+  row(v, "Supply", `${tb.fmt(t.supply, lotTok.decimals)} ${L}`);
+  row(v, "Prices quoted per", perText);
+  row(v, "Reserve", `${tb.fmt(t.reserve, payTok.decimals)} ${P}`);
+  row(v, "Smallest quantity", `${tb.fmt(t.min_quantity, lotTok.decimals)} ${L}`);
+  row(v, "Smallest deposit", `${tb.fmt(a.deposit_floor, payTok.decimals)} ${P}`);
   row(v, "Forfeit if not revealed", (t.forfeit_bps / 100) + "% of the deposit, locked for good");
   row(v, "Approved bidders only", t.allowlist ? "yes" : "no");
   row(v, "Commits through ledger", String(a.commit_end));
@@ -190,9 +201,9 @@ async function load() {
   row(v, "Bids committed", String(a.bid_count));
   row(v, "Revealed bids in the book", String(book.length));
   if (a.settled) {
-    row(v, "Sold", tb.fmt(a.sold) + " lot tokens");
-    row(v, "Clearing price", tb.fmt(a.price) + " payment tokens");
-    row(v, "Seller proceeds", tb.fmt(a.proceeds) + " payment tokens");
+    row(v, "Sold", `${tb.fmt(a.sold, lotTok.decimals)} ${L}`);
+    row(v, "Clearing price", `${tb.fmt(a.price, payTok.decimals)} ${P} per ${perText}`);
+    row(v, "Seller proceeds", `${tb.fmt(a.proceeds, payTok.decimals)} ${P}`);
   }
   if (me) {
     if (t.allowlist) {
@@ -201,7 +212,7 @@ async function load() {
     }
     try {
       const b = await tb.read(sdk, net, contractId(), "bid", { id, bidder: me });
-      row(v, "Your bid", `deposit ${tb.fmt(b.deposit)}, ${b.revealed ? "revealed" : "sealed"}${b.refund_claimed ? ", refund claimed" : ""}${b.units_claimed ? ", units claimed" : ""}`);
+      row(v, "Your bid", `deposit ${tb.fmt(b.deposit, payTok.decimals)} ${P}, ${b.revealed ? "revealed" : "sealed"}${b.refund_claimed ? ", refund claimed" : ""}${b.units_claimed ? ", units claimed" : ""}`);
     } catch {
       row(v, "Your bid", "none");
     }
@@ -221,11 +232,11 @@ async function seal() {
   if (!me) throw new Error("connect a wallet first");
   const id = auctionId();
   if (lotUnit === null) await load();
-  const quantity = tb.parseAmount($("qty").value);
-  const price = tb.parseAmount($("price").value);
-  const deposit = tb.parseAmount($("deposit").value);
+  const quantity = tb.parseAmount($("qty").value, lotTok.decimals);
+  const price = tb.parseAmount($("price").value, payTok.decimals);
+  const deposit = tb.parseAmount($("deposit").value, payTok.decimals);
   const need = tb.cost(quantity, price, lotUnit);
-  if (need > deposit) throw new Error(`the deposit must be at least ${tb.fmt(need)} for this bid`);
+  if (need > deposit) throw new Error(`the deposit must be at least ${tb.fmt(need, payTok.decimals)} for this bid`);
   const salt = tb.randomSalt();
   const c = await tb.commitment(id, me, quantity, price, salt);
   sealed = { contract: contractId(), id: id.toString(), bidder: me, quantity: quantity.toString(),

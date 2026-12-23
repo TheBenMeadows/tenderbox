@@ -298,13 +298,16 @@ fn refusals() {
         }),
         Err(Ok(Error::BadReserve))
     );
-    // min_quantity * 99 overflows an i128.
+    // min_quantity * 99 does not fit in an i128, which means it is above any
+    // supply, so the book bound passes and create goes on to the next check
+    // (here the reserve, whose cost for min_quantity does not fit either).
     assert_eq!(
         bad(&|x| {
             x.supply = i128::MAX;
             x.min_quantity = i128::MAX / 50;
+            x.reserve = 1 << 100;
         }),
-        Err(Ok(Error::BadMinQuantity))
+        Err(Ok(Error::BadReserve))
     );
     assert_eq!(bad(&|x| x.commit_ledgers = 0), Err(Ok(Error::BadWindows)));
     assert_eq!(bad(&|x| x.reveal_ledgers = 1_000_001), Err(Ok(Error::BadWindows)));
@@ -357,7 +360,7 @@ fn overflowing_cost_is_over_deposit() {
     let mut x = w.terms(big, 1, 2, 2);
     x.min_quantity = big;
     let id = w.tb.create(&seller, &x);
-    let price: i128 = 1 << 30; // big * price does not fit in an i128
+    let price: i128 = 1 << 30; // big * price / 1 does not fit in an i128
     w.bid(id, &a, big, price, big, 1);
     w.advance(3);
     assert_eq!(w.tb.try_reveal(&id, &a, &big, &price, &w.salt(1)), Err(Ok(Error::OverDeposit)));
@@ -586,6 +589,185 @@ fn windows_must_fit_the_maximum_ttl() {
     let seller = w.actor(5, 0);
     assert_eq!(w.tb.try_create(&seller, &w.terms(1, 1, 500_000, 400_000)), Err(Ok(Error::BadWindows)));
     assert!(w.tb.try_create(&seller, &w.terms(1, 1, 400_000, 400_000)).is_ok());
+}
+
+/// A plain token with i128 balances and 18 decimals, for amounts far past
+/// what a Stellar Asset Contract holds.
+#[contract]
+pub struct Token18;
+
+#[contractimpl]
+impl Token18 {
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        let b: i128 = env.storage().persistent().get(&to).unwrap_or(0);
+        env.storage().persistent().set(&to, &(b + amount));
+    }
+    pub fn balance(env: Env, id: Address) -> i128 {
+        env.storage().persistent().get(&id).unwrap_or(0)
+    }
+    pub fn decimals(_env: Env) -> u32 {
+        18
+    }
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        from.require_auth();
+        let f: i128 = env.storage().persistent().get(&from).unwrap_or(0);
+        if f < amount {
+            panic!("insufficient balance");
+        }
+        let t: i128 = env.storage().persistent().get(&to).unwrap_or(0);
+        env.storage().persistent().set(&from, &(f - amount));
+        env.storage().persistent().set(&to, &(t + amount));
+    }
+}
+
+const E18: i128 = 1_000_000_000_000_000_000;
+
+/// A sale of 1,000,000 tokens of an 18-decimal token for an 18-decimal
+/// dollar, priced per whole token (lot_unit 10^18), where every product
+/// quantity * price is far above i128 but every cost fits.
+#[test]
+fn eighteen_decimal_tokens() {
+    let w = World::new();
+    let lot = w.env.register(Token18, ());
+    let pay = w.env.register(Token18, ());
+    let (lc, pc) = (Token18Client::new(&w.env, &lot), Token18Client::new(&w.env, &pay));
+    let seller = Address::generate(&w.env);
+    lc.mint(&seller, &(1_000_000 * E18));
+    let t = Terms {
+        lot_token: lot.clone(),
+        pay_token: pay.clone(),
+        supply: 1_000_000 * E18,
+        lot_unit: E18,
+        reserve: E18 / 2,
+        min_quantity: 11_000 * E18,
+        min_deposit: 1,
+        forfeit_bps: 100,
+        allowlist: false,
+        commit_ledgers: 2,
+        reveal_ledgers: 2,
+    };
+    let id = w.tb.create(&seller, &t);
+    // The floor is 11,000 tokens at 0.5: 5,500 dollars.
+    assert_eq!(w.tb.auction(&id).deposit_floor, 5_500 * E18);
+    let a = Address::generate(&w.env);
+    let b = Address::generate(&w.env);
+    pc.mint(&a, &(600_000 * E18));
+    pc.mint(&b, &(500_000 * E18));
+    w.bid(id, &a, 600_000 * E18, 99 * E18 / 100, 600_000 * E18, 1); // 0.99
+    w.bid(id, &b, 500_000 * E18, 98 * E18 / 100 + 1, 500_000 * E18, 2); // 0.98 plus one base unit
+    w.advance(3);
+    w.tb.reveal(&id, &a, &(600_000 * E18), &(99 * E18 / 100), &w.salt(1));
+    w.tb.reveal(&id, &b, &(500_000 * E18), &(98 * E18 / 100 + 1), &w.salt(2));
+    w.advance(2);
+    w.tb.settle(&id);
+    let au = w.tb.auction(&id);
+    let p = 98 * E18 / 100 + 1;
+    assert_eq!((au.sold, au.price), (1_000_000 * E18, p));
+    // a pays 600,000 * p / 10^18 = 588,000 dollars plus 600,000 base units.
+    let pay_a = 588_000 * E18 + 600_000;
+    let pay_b = 392_000 * E18 + 400_000;
+    assert_eq!(au.proceeds, pay_a + pay_b);
+    assert_eq!(w.tb.claim(&id, &a), (600_000 * E18, 600_000 * E18 - pay_a));
+    assert_eq!(w.tb.claim(&id, &b), (400_000 * E18, 500_000 * E18 - pay_b));
+    assert_eq!(w.tb.claim_seller(&id), (0, pay_a + pay_b));
+    assert_eq!(pc.balance(&w.tb.address), 0);
+    assert_eq!(lc.balance(&w.tb.address), 0);
+    assert_eq!(pc.balance(&a) + pc.balance(&b) + pc.balance(&seller), 1_100_000 * E18);
+}
+
+/// The judge's case: 1,000 tokens at 1.0 with lot_unit 10^18 cost exactly
+/// 10^21 base units, although quantity * price is 10^39.
+#[test]
+fn cost_does_not_overflow_when_the_result_fits() {
+    assert_eq!(crate::cost(1_000 * E18, E18, E18), Some(1_000 * E18));
+    assert_eq!(crate::cost(i128::MAX, i128::MAX, i128::MAX), Some(i128::MAX));
+    assert_eq!(crate::cost(i128::MAX, 2, 1), None);
+    assert_eq!(crate::cost(i128::MAX, 2, 2), Some(i128::MAX));
+    assert_eq!(crate::cost(i128::MAX, 3, 2), None);
+    assert_eq!(crate::cost(7, 1, 3), Some(3));
+    assert_eq!(crate::cost(0, 5, 3), Some(0));
+}
+
+/// The book's running sum of quantities may exceed i128 when supplies are
+/// huge; the reveal must still work, and the extra bid drops out.
+#[test]
+fn huge_supply_third_reveal() {
+    let w = World::new();
+    let lot = w.env.register(Token18, ());
+    let pay = w.env.register(Token18, ());
+    let (lc, pc) = (Token18Client::new(&w.env, &lot), Token18Client::new(&w.env, &pay));
+    let supply = i128::MAX / 2 + 1;
+    let seller = Address::generate(&w.env);
+    lc.mint(&seller, &supply);
+    let lot_unit: i128 = 1_000_000_000_000_000_000_000_000_000_000; // 10^30
+    let t = Terms {
+        lot_token: lot.clone(),
+        pay_token: pay.clone(),
+        supply,
+        lot_unit,
+        reserve: 1,
+        min_quantity: supply / 99 + 1,
+        min_deposit: 1,
+        forfeit_bps: 1,
+        allowlist: false,
+        commit_ledgers: 1,
+        reveal_ledgers: 1,
+    };
+    let id = w.tb.create(&seller, &t);
+    let c = crate::cost(supply, 1, lot_unit).unwrap();
+    let mut who = std::vec::Vec::new();
+    for k in 0..3u8 {
+        let a = Address::generate(&w.env);
+        pc.mint(&a, &c);
+        w.bid(id, &a, supply, 1, c, k);
+        who.push(a);
+    }
+    w.advance(2);
+    for k in 0..3usize {
+        w.tb.reveal(&id, &who[k], &supply, &1, &w.salt(k as u8));
+    }
+    // The first two bids hold 2 * supply, more than an i128: the third drops.
+    assert_eq!(w.tb.book(&id).len(), 2);
+    w.advance(1);
+    w.tb.settle(&id);
+    let au = w.tb.auction(&id);
+    assert_eq!((au.sold, au.price), (supply, 1));
+    assert_eq!(w.tb.claim(&id, &who[0]), (supply, 0));
+    assert_eq!(w.tb.claim(&id, &who[2]), (0, c));
+}
+
+/// No claim works before settlement, and a winner's units are always paid
+/// for: what it gets back is its deposit minus exactly the cost of its units.
+#[test]
+fn claims_before_settlement_are_refused_and_units_are_paid_for() {
+    let w = World::new();
+    let seller = w.actor(10, 0);
+    let a = w.actor(0, 1_000);
+    let b = w.actor(0, 1_000);
+    let id = w.tb.create(&seller, &w.terms(10, 1, 2, 2));
+    w.bid(id, &a, 6, 30, 500, 1);
+    w.bid(id, &b, 6, 20, 500, 2);
+    for at in [0u32, 3, 2] {
+        w.advance(at);
+        if at == 3 {
+            w.tb.reveal(&id, &a, &6, &30, &w.salt(1));
+            w.tb.reveal(&id, &b, &6, &20, &w.salt(2));
+        }
+        assert_eq!(w.tb.try_claim_refund(&id, &a), Err(Ok(Error::NotSettled)));
+        assert_eq!(w.tb.try_claim_units(&id, &a), Err(Ok(Error::NotSettled)));
+        assert_eq!(w.tb.try_claim(&id, &a), Err(Ok(Error::NotSettled)));
+        assert_eq!(w.tb.try_claim_seller(&id), Err(Ok(Error::NotSettled)));
+    }
+    assert_eq!(w.bal(&w.pay, &a), 500);
+    w.tb.settle(&id);
+    // Price 20 (b's, the highest that lost a unit): a pays 6 * 20 = 120.
+    assert_eq!(w.tb.claim_units(&id, &a), 6);
+    assert_eq!(w.tb.claim_refund(&id, &a), 500 - 120);
+    assert_eq!(w.bal(&w.lot, &a), 6);
+    assert_eq!(w.bal(&w.pay, &a), 1_000 - 120);
+    assert_eq!(w.tb.claim(&id, &b), (4, 500 - 80));
+    assert_eq!(w.tb.claim_seller(&id), (0, 200));
+    w.check_conservation();
 }
 
 /// A token that delivers one unit less than it is asked to move.

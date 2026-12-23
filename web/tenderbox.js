@@ -154,19 +154,41 @@ export async function send(sdk, net, contractId, source, name, v, sign) {
   throw new Error("not confirmed after 120 s: " + sent.hash);
 }
 
-// Formats a base-unit amount as a decimal token amount.
-export function fmt(base) {
+// Formats a base-unit amount as a decimal amount of a token with
+// `decimals` decimals (7 for Stellar Asset Contracts).
+export function fmt(base, decimals = 7) {
   const v = BigInt(base);
-  const whole = v / UNIT;
-  const frac = (v % UNIT).toString().padStart(7, "0").replace(/0+$/, "");
+  const one = 10n ** BigInt(decimals);
+  const whole = v / one;
+  const frac = decimals ? (v % one).toString().padStart(decimals, "0").replace(/0+$/, "") : "";
   return frac ? `${whole}.${frac}` : `${whole}`;
 }
 
-// Parses a decimal token amount into base units.
-export function parseAmount(text) {
-  const m = /^\s*(\d+)(?:\.(\d{0,7}))?\s*$/.exec(text);
-  if (!m) throw new Error("enter an amount like 6 or 2.5 (at most 7 decimals)");
-  return BigInt(m[1]) * UNIT + BigInt((m[2] || "").padEnd(7, "0"));
+// Parses a decimal amount of a token with `decimals` decimals into base
+// units.
+export function parseAmount(text, decimals = 7) {
+  const m = new RegExp(`^\\s*(\\d+)(?:\\.(\\d{0,${decimals}}))?\\s*$`).exec(text);
+  if (!m) throw new Error(`enter an amount like 6 or 2.5 (at most ${decimals} decimals)`);
+  return BigInt(m[1]) * 10n ** BigInt(decimals) + BigInt((m[2] || "").padEnd(decimals, "0") || "0");
+}
+
+// Reads a token's decimals and symbol from its contract ("native" is shown
+// as XLM).
+export async function tokenInfo(sdk, net, tokenId) {
+  const call = async (fn) => {
+    const src = new sdk.Account(sdk.Keypair.random().publicKey(), "0");
+    const tx = new sdk.TransactionBuilder(src, { fee: "100", networkPassphrase: net.passphrase })
+      .addOperation(new sdk.Contract(tokenId).call(fn))
+      .setTimeout(30)
+      .build();
+    const sim = await retry(() => server(sdk, net).simulateTransaction(tx));
+    if (sdk.rpc.Api.isSimulationError(sim)) throw new Error(sim.error);
+    return sdk.scValToNative(sim.result.retval);
+  };
+  const decimals = Number(await call("decimals"));
+  let symbol = await call("symbol").catch(() => "");
+  if (symbol === "native") symbol = "XLM";
+  return { decimals, symbol: String(symbol) };
 }
 
 // Payment base units for `quantity` lot base units at `price` per

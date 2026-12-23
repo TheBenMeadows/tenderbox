@@ -153,7 +153,9 @@ check("connect shows the account on Testnet", true);
 await page.click("#load");
 await page.waitForFunction(() => document.querySelectorAll("#view tr").length > 10);
 const viewText = await page.locator("#view").textContent();
-check("load shows the reserve as a decimal", /Reserve0\.97 payment tokens/.test(viewText.replace(/\s+/g, "")) || viewText.includes("0.97 payment tokens"));
+check("load shows the reserve in XLM, read from the token", viewText.includes("0.97 XLM"), viewText.slice(0, 200));
+check("load shows the lot token's symbol and decimals", viewText.includes("PAGE (7 decimals)"));
+check("the price label names both tokens", (await page.locator("#priceLabel").textContent()) === "Price per 1 PAGE (XLM)");
 
 await page.fill("#qty", "2");
 await page.fill("#price", "0.985");

@@ -395,11 +395,56 @@ pub fn forfeit_of(amount: i128, bps: u32) -> i128 {
 }
 
 /// Payment base units for `quantity` lot base units at `price` per
-/// `lot_unit`: the exact amount rounded up. None if `quantity * price`
-/// overflows.
+/// `lot_unit`: the exact value of `quantity * price / lot_unit` rounded up.
+/// The product is formed in 256 bits, so this is `None` only when the
+/// rounded-up result itself does not fit in an `i128` (or an input is
+/// negative or `lot_unit` is not positive).
 pub fn cost(quantity: i128, price: i128, lot_unit: i128) -> Option<i128> {
-    let x = quantity.checked_mul(price)?;
-    Some(x / lot_unit + if x % lot_unit != 0 { 1 } else { 0 })
+    if quantity < 0 || price < 0 || lot_unit < 1 {
+        return None;
+    }
+    let (hi, lo) = mul_wide(quantity as u128, price as u128);
+    let (q, r) = div_wide(hi, lo, lot_unit as u128)?;
+    let c = if r != 0 { q.checked_add(1)? } else { q };
+    if c > i128::MAX as u128 {
+        return None;
+    }
+    Some(c as i128)
+}
+
+/// Full 256-bit product of two `u128`s, as (high, low) halves.
+fn mul_wide(a: u128, b: u128) -> (u128, u128) {
+    const M: u128 = u64::MAX as u128;
+    let (a1, a0) = (a >> 64, a & M);
+    let (b1, b0) = (b >> 64, b & M);
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 64) + (p01 & M) + (p10 & M);
+    let lo = (p00 & M) | (mid << 64);
+    let hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+    (hi, lo)
+}
+
+/// Divides the 256-bit number (hi, lo) by `d`, returning (quotient,
+/// remainder), or `None` if the quotient does not fit in a `u128`.
+fn div_wide(hi: u128, lo: u128, d: u128) -> Option<(u128, u128)> {
+    if hi >= d {
+        return None;
+    }
+    let mut r = hi;
+    let mut q: u128 = 0;
+    for i in (0..128).rev() {
+        let carry = r >> 127;
+        r = (r << 1) | ((lo >> i) & 1);
+        q <<= 1;
+        if carry == 1 || r >= d {
+            r = r.wrapping_sub(d);
+            q |= 1;
+        }
+    }
+    Some((q, r))
 }
 
 /// Moves `amount` of `token` from `from` into the contract and checks that
@@ -463,11 +508,12 @@ fn insert(book: &mut Vec<Entry>, e: Entry, supply: i128) {
         if n < 2 {
             break;
         }
-        let mut units: i128 = 0;
+        // A sum that does not fit in an i128 is certainly above `supply`.
+        let mut units: Option<i128> = Some(0);
         for i in 0..n - 1 {
-            units += book.get_unchecked(i).quantity;
+            units = units.and_then(|u| u.checked_add(book.get_unchecked(i).quantity));
         }
-        if units > supply {
+        if units.map_or(true, |u| u > supply) {
             book.pop_back();
         } else {
             break;
@@ -508,10 +554,11 @@ fn check_terms(env: &Env, t: &Terms) -> Result<i128, Error> {
         return Err(Error::BadMinQuantity);
     }
     // A book that keeps a bid only while the bids above it hold at most
-    // `supply` units has at most supply / min_quantity + 1 bids.
+    // `supply` units has at most supply / min_quantity + 1 bids. A product
+    // too large for an i128 is certainly at least `supply`.
     match t.min_quantity.checked_mul((BOOK_MAX - 1) as i128) {
-        Some(u) if u >= t.supply => {}
-        _ => return Err(Error::BadMinQuantity),
+        Some(u) if u < t.supply => return Err(Error::BadMinQuantity),
+        _ => {}
     }
     if t.min_deposit < 1 {
         return Err(Error::BadMinDeposit);
