@@ -97,13 +97,14 @@ export function args(sdk, name, v) {
   }
 }
 
-// Retries a call that the RPC refused because it was busy.
+// Retries a call that the RPC refused because it was busy, or that failed
+// on the network.
 export async function retry(fn, tries = 5) {
   for (let i = 1; ; i++) {
     try {
       return await fn();
     } catch (e) {
-      const busy = /queue full|retry later|429|503/i.test(String((e && e.message) || JSON.stringify(e)));
+      const busy = /queue full|retry later|429|503|fetch failed|ECONNRESET|ETIMEDOUT|socket hang up/i.test(String((e && e.message) || JSON.stringify(e)));
       if (!busy || i >= tries) throw e;
       await new Promise((r) => setTimeout(r, 3000 * i));
     }
@@ -132,7 +133,7 @@ export async function read(sdk, net, contractId, name, v = {}) {
 // for the result. Returns { hash, result }.
 export async function send(sdk, net, contractId, source, name, v, sign) {
   const rpc = server(sdk, net);
-  const account = await rpc.getAccount(source);
+  const account = await retry(() => rpc.getAccount(source));
   const tx = new sdk.TransactionBuilder(account, { fee: "1000000", networkPassphrase: net.passphrase })
     .addOperation(new sdk.Contract(contractId).call(name, ...args(sdk, name, v)))
     .setTimeout(120)
@@ -140,10 +141,10 @@ export async function send(sdk, net, contractId, source, name, v, sign) {
   const prepared = await retry(() => rpc.prepareTransaction(tx));
   const signedXdr = await sign(prepared.toXDR());
   const signed = sdk.TransactionBuilder.fromXDR(signedXdr, net.passphrase);
-  const sent = await rpc.sendTransaction(signed);
+  const sent = await retry(() => rpc.sendTransaction(signed));
   if (sent.status === "ERROR") throw new Error("rejected: " + JSON.stringify(sent.errorResult));
   for (let i = 0; i < 60; i++) {
-    const got = await rpc.getTransaction(sent.hash);
+    const got = await retry(() => rpc.getTransaction(sent.hash));
     if (got.status === "SUCCESS") {
       return { hash: sent.hash, result: got.returnValue ? sdk.scValToNative(got.returnValue) : null };
     }

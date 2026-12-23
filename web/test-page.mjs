@@ -65,14 +65,14 @@ async function submit(kp, op, soroban) {
   tx.sign(kp);
   const sent = await rpc.sendTransaction(tx);
   for (let i = 0; i < 60; i++) {
-    const got = await rpc.getTransaction(sent.hash);
+    const got = await tb.retry(() => rpc.getTransaction(sent.hash));
     if (got.status === "SUCCESS") return got;
     if (got.status === "FAILED") throw new Error("failed: " + sent.hash);
     await new Promise((r) => setTimeout(r, 2000));
   }
   throw new Error("timeout " + sent.hash);
 }
-const ledger = async () => (await rpc.getLatestLedger()).sequence;
+const ledger = async () => (await tb.retry(() => rpc.getLatestLedger())).sequence;
 async function waitPast(target) {
   while ((await ledger()) <= target) await new Promise((r) => setTimeout(r, 4000));
 }

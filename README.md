@@ -162,7 +162,7 @@ Not tested: the real Varial or Freighter extension (its connect and signing prom
 
 `python3 scripts/mutate.py` plants 40 deliberate bugs in the contract one at a time, including the removal of each of the nine `require_auth` calls, and checks that the tests catch each one. A mutant counts as killed only when at least one test fails, and the script prints which tests caught it; a build failure or a run that fails without a failing test is reported as an error. It writes scratch copies to the system temporary directory (set `TMPDIR` to move them) and runs the capacity test with 130 bidders (`TB_BIDDERS`) to save time.
 
-RESULTS_PLACEHOLDER
+Results on 2026-12-23 (Linux x86-64, Rust 1.95, Stellar CLI 30.0.1, soroban-sdk 30.1): `cargo test` reports `test result: ok. 28 passed; 0 failed`. `python3 scripts/mutate.py` reports `40 of 40 mutants killed`, in the work copy and again in a clean clone. Besides each of the nine `require_auth` removals, the mutants include: losing bids never set the price; bids below the reserve enter the book; a tie goes to the later commit; sealed bids forfeit nothing; forfeits go to the seller; a reveal may cost more than the deposit; costs round down; proceeds computed on the total rather than per winner; an approval for auction 1 admits a bidder to every auction; approvals are not kept live; revoke removes a bidder who already committed; a forfeit, reserve or lot unit of 0 is accepted; the window bound ignores the maximum TTL; the book drops a bid that can still set the price, or never drops one; storage TTL is never extended; fee-taking tokens are accepted; units or a refund can be claimed twice; and a refund does not reduce the auction's account. The work-copy run took 86 minutes on a loaded 12-core machine. `node test.mjs` (against the contract below and against a fresh one), `node test-write.mjs` and `node test-page.mjs` (against a fresh one) printed `all checks passed`, `all write-path checks passed` and `all page checks passed`.
 
 ## On testnet
 
@@ -206,7 +206,7 @@ Run of `scripts/testnet-demo.sh` on 2026-12-23 (00:07 UTC). Every check printed 
 
 State of the contract after the run: auction 1 is settled and fully claimed (it owes 0 TBILL and 0 TUSD; the contract holds exactly erin's 5,000 TUSD, locked). Auction 2 is open, taking commits through ledger 6,792,262 (about 23 days from the run), and is the only other auction on the contract, so the contract owes exactly its 1,000 TNOTE escrow and nothing else. Anyone who commits to auction 2 from the web page changes these numbers; the demo itself never opens a third auction here.
 
-CLEAN_PLACEHOLDER
+A second run, from a clean clone of this repository with fresh friendbot identities, deployed contract `CBCCZ2KWFRHDWMI3JAKFPUEM6WZBN3Y4DWGSIEVXLB3AWDHF45PJBIDO` from the same Wasm hash and passed every check (settle: https://stellar.expert/explorer/testnet/tx/113a21d38ac9464a4bc44118a503a90833e9251d5ae29f317065a5525e856f9e). The headless page and write-path tests ran against that second contract, which therefore holds a few more small auctions; the contract above was left as described.
 
 ## Limits
 
