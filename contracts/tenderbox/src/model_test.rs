@@ -568,3 +568,30 @@ proptest! {
         prop_assert_eq!(crate::cost(q, p, unit), c.to_i128());
     }
 }
+
+// Products far above 2^128, where the quotient itself does not fit in 128
+// bits, against the host's I256 on a fixed grid (the random test above
+// reaches these only by chance).
+#[test]
+fn cost_matches_host_on_huge_products() {
+    use soroban_sdk::{Env, I256};
+    let env = Env::default();
+    let big = [i128::MAX, 1i128 << 126, 3i128 << 120, (1i128 << 100) + 12_345, 1_000 * 1_000_000_000_000_000_000];
+    let units = [1i128, 2, 3, (1i128 << 64) + 1, 1i128 << 100, (1i128 << 120) + 7, 1_000_000_000_000_000_000, i128::MAX];
+    let mut checked = 0;
+    for q in big {
+        for p in big {
+            for unit in units {
+                let x = I256::from_i128(&env, q).mul(&I256::from_i128(&env, p));
+                let d = I256::from_i128(&env, unit);
+                let mut c = x.div(&d);
+                if x.rem_euclid(&d) != I256::from_i128(&env, 0) {
+                    c = c.add(&I256::from_i128(&env, 1));
+                }
+                assert_eq!(crate::cost(q, p, unit), c.to_i128(), "cost({q}, {p}, {unit})");
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 200);
+}

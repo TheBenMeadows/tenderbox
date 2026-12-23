@@ -688,6 +688,20 @@ fn cost_does_not_overflow_when_the_result_fits() {
     assert_eq!(crate::cost(0, 5, 3), Some(0));
 }
 
+/// The 256-by-128-bit division refuses a quotient wider than 128 bits, as
+/// its contract says, and divides exactly otherwise. (Through `cost` alone
+/// the refusal did not show in any case tried, including 2,200 compared
+/// with the host's I256: without it the division returned a quotient above
+/// i128::MAX, which `cost` refuses anyway.)
+#[test]
+fn wide_division_contract() {
+    assert_eq!(crate::div_wide(5, 0, 5), None);
+    assert_eq!(crate::div_wide(u128::MAX, u128::MAX, 2), None);
+    assert_eq!(crate::div_wide(1, 0, 2), Some((1u128 << 127, 0)));
+    // (2^128 + 7) / 3
+    assert_eq!(crate::div_wide(1, 7, 3), Some((113_427_455_640_312_821_154_458_202_477_256_070_487, 2)));
+}
+
 /// The book's running sum of quantities may exceed i128 when supplies are
 /// huge; the reveal must still work, and the extra bid drops out.
 #[test]
