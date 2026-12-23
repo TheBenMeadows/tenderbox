@@ -3,16 +3,19 @@
 //! every revealed bid (no book) and clears an auction unit by unit: every bid
 //! is split into single units, the units are sorted, the top `supply` units
 //! win and the next unit sets the price. The contract instead keeps a bounded
-//! book and clears bid by bid. After every step the test checks that both
-//! agree on every refusal, payout, wallet balance and result, that each
-//! token's escrow balance equals what is owed plus what is locked, and that
-//! no token is created or lost.
+//! book and clears bid by bid. The model also computes rounding and forfeits
+//! its own way (plain integer arithmetic on small values) rather than calling
+//! the contract's `cost` or `forfeit_of`. After every step the test checks
+//! that both agree on every refusal, payout, wallet balance and result, that
+//! each token's escrow balance equals what is owed plus what is locked, and
+//! that no token is created or lost.
 extern crate std;
 
 use crate::test::World;
-use crate::{forfeit_of, Error, Terms, BOOK_MAX};
+use crate::{Error, Terms, BOOK_MAX};
 use proptest::prelude::*;
 use soroban_sdk::{Address, Vec as SVec};
+use std::vec;
 use std::vec::Vec;
 
 const ACTORS: usize = 5;
@@ -21,30 +24,53 @@ const PAY0: i128 = 100_000;
 
 #[derive(Clone, Debug)]
 enum Op {
-    Create { seller: usize, supply: i128, reserve: i128, min_q: i128, min_dep: i128, bps: u32, allowlist: bool, cw: u32, rw: u32 },
+    Create { seller: usize, supply: i128, unit: i128, reserve: i128, min_q: i128, min_dep: i128, bps: u32, allowlist: bool, cw: u32, rw: u32 },
     Approve { auction: u64, bidder: usize },
+    Revoke { auction: u64, bidder: usize },
     Commit { auction: u64, bidder: usize, q: i128, p: i128, extra: i128, salt: u8 },
     Reveal { auction: u64, bidder: usize, wrong_salt: bool },
     Advance { n: u32 },
     Settle { auction: u64 },
+    ClaimUnits { auction: u64, bidder: usize },
+    ClaimRefund { auction: u64, bidder: usize },
     Claim { auction: u64, bidder: usize },
     ClaimSeller { auction: u64 },
 }
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        2 => (0..ACTORS, 1i128..=6, 0i128..=4, 1i128..=3, 1i128..=12, prop::sample::select(std::vec![0u32, 2_500, 10_000]), prop::bool::weighted(0.3), 1u32..=4, 1u32..=4)
-            .prop_map(|(seller, supply, reserve, min_q, min_dep, bps, allowlist, cw, rw)| Op::Create { seller, supply, reserve, min_q, min_dep, bps, allowlist, cw, rw }),
+        2 => (0..ACTORS, 1i128..=6, prop::sample::select(std::vec![1i128, 2, 3, 5]), 0i128..=4, 1i128..=3, 1i128..=12,
+              prop::sample::select(std::vec![0u32, 1, 2_500, 3_333, 10_000]), prop::bool::weighted(0.3), 1u32..=4, 1u32..=4)
+            .prop_map(|(seller, supply, unit, reserve, min_q, min_dep, bps, allowlist, cw, rw)|
+                Op::Create { seller, supply, unit, reserve, min_q, min_dep, bps, allowlist, cw, rw }),
         2 => (1u64..=3, 0..ACTORS).prop_map(|(auction, bidder)| Op::Approve { auction, bidder }),
+        1 => (1u64..=3, 0..ACTORS).prop_map(|(auction, bidder)| Op::Revoke { auction, bidder }),
         6 => (1u64..=3, 0..ACTORS, 0i128..=7, 1i128..=8, -3i128..=12, any::<u8>())
             .prop_map(|(auction, bidder, q, p, extra, salt)| Op::Commit { auction, bidder, q, p, extra, salt }),
         5 => (1u64..=3, 0..ACTORS, prop::bool::weighted(0.15))
             .prop_map(|(auction, bidder, wrong_salt)| Op::Reveal { auction, bidder, wrong_salt }),
         3 => (1u32..=6).prop_map(|n| Op::Advance { n }),
         2 => (1u64..=3).prop_map(|auction| Op::Settle { auction }),
-        3 => (1u64..=3, 0..ACTORS).prop_map(|(auction, bidder)| Op::Claim { auction, bidder }),
+        1 => (1u64..=3, 0..ACTORS).prop_map(|(auction, bidder)| Op::ClaimUnits { auction, bidder }),
+        1 => (1u64..=3, 0..ACTORS).prop_map(|(auction, bidder)| Op::ClaimRefund { auction, bidder }),
+        2 => (1u64..=3, 0..ACTORS).prop_map(|(auction, bidder)| Op::Claim { auction, bidder }),
         1 => (1u64..=3).prop_map(|auction| Op::ClaimSeller { auction }),
     ]
+}
+
+/// The model's rounding: the smallest whole number of payment units that is
+/// at least q * p / unit, found by counting up.
+fn pay_for(q: i128, p: i128, unit: i128) -> i128 {
+    let mut c = (q * p) / unit;
+    while c * unit < q * p {
+        c += 1;
+    }
+    c
+}
+
+/// The model's forfeit: floor of deposit * bps / 10000 on small values.
+fn forfeit(deposit: i128, bps: u32) -> i128 {
+    deposit * bps as i128 / 10_000
 }
 
 #[derive(Clone, Debug)]
@@ -55,7 +81,8 @@ struct MBid {
     salt: u8,
     deposit: i128,
     revealed: bool,
-    claimed: bool,
+    units_claimed: bool,
+    refund_claimed: bool,
     won: i128,
 }
 
@@ -63,6 +90,7 @@ struct MBid {
 struct MAuction {
     seller: usize,
     supply: i128,
+    unit: i128,
     reserve: i128,
     min_q: i128,
     floor: i128,
@@ -120,19 +148,23 @@ impl Model {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn create(&mut self, seller: usize, supply: i128, reserve: i128, min_q: i128, min_dep: i128, bps: u32, allowlist: bool, cw: u32, rw: u32) -> Result<(), Error> {
+    fn create(&mut self, seller: usize, supply: i128, unit: i128, reserve: i128, min_q: i128, min_dep: i128, bps: u32, allowlist: bool, cw: u32, rw: u32) -> Result<(), Error> {
         if reserve < 1 {
             return Err(Error::BadReserve);
         }
         if min_q > supply {
             return Err(Error::BadMinQuantity);
         }
+        if bps == 0 {
+            return Err(Error::BadForfeit);
+        }
         self.auctions.push(MAuction {
             seller,
             supply,
+            unit,
             reserve,
             min_q,
-            floor: min_dep.max(reserve * min_q),
+            floor: min_dep.max(pay_for(min_q, reserve, unit)),
             bps,
             allowlist,
             approved: Vec::new(),
@@ -161,6 +193,22 @@ impl Model {
         Ok(())
     }
 
+    fn revoke(&mut self, id: u64, bidder: usize) -> Result<(), Error> {
+        let i = self.get(id)?;
+        if !self.auctions[i].allowlist {
+            return Err(Error::NoAllowlist);
+        }
+        if self.phase(&self.auctions[i]) != MPhase::Commit {
+            return Err(Error::NotCommitPhase);
+        }
+        let a = &mut self.auctions[i];
+        if a.bids.iter().any(|b| b.bidder == bidder) {
+            return Err(Error::AlreadyBid);
+        }
+        a.approved.retain(|x| *x != bidder);
+        Ok(())
+    }
+
     fn commit(&mut self, id: u64, bidder: usize, q: i128, p: i128, deposit: i128, salt: u8) -> Result<(), Error> {
         let i = self.get(id)?;
         if self.phase(&self.auctions[i]) != MPhase::Commit {
@@ -179,7 +227,7 @@ impl Model {
         if deposit < a.floor {
             return Err(Error::LowDeposit);
         }
-        a.bids.push(MBid { bidder, q, p, salt, deposit, revealed: false, claimed: false, won: 0 });
+        a.bids.push(MBid { bidder, q, p, salt, deposit, revealed: false, units_claimed: false, refund_claimed: false, won: 0 });
         self.wallet[bidder][PAY] -= deposit;
         self.owed[PAY] += deposit;
         Ok(())
@@ -191,7 +239,7 @@ impl Model {
             return Err(Error::NotRevealPhase);
         }
         let a = &mut self.auctions[i];
-        let (supply, min_q) = (a.supply, a.min_q);
+        let (supply, min_q, unit) = (a.supply, a.min_q, a.unit);
         let b = a.bids.iter_mut().find(|b| b.bidder == bidder).ok_or(Error::NoBid)?;
         if b.revealed {
             return Err(Error::Revealed);
@@ -202,7 +250,7 @@ impl Model {
         if wrong_salt {
             return Err(Error::HashMismatch);
         }
-        if b.q * b.p > b.deposit {
+        if pay_for(b.q, b.p, unit) > b.deposit {
             return Err(Error::OverDeposit);
         }
         b.revealed = true;
@@ -235,30 +283,56 @@ impl Model {
         }
         a.settled = true;
         a.sold = k as i128;
-        let forfeits: i128 = a.bids.iter().filter(|b| !b.revealed).map(|b| forfeit_of(b.deposit, a.bps)).sum();
+        let forfeits: i128 = a.bids.iter().filter(|b| !b.revealed).map(|b| forfeit(b.deposit, a.bps)).sum();
         self.owed[PAY] -= forfeits;
         self.locked[PAY] += forfeits;
         Ok(())
     }
 
-    fn claim(&mut self, id: u64, bidder: usize) -> Result<(i128, i128), Error> {
+    fn bid_mut(&mut self, id: u64, bidder: usize) -> Result<(usize, usize), Error> {
         let i = self.get(id)?;
-        let a = &mut self.auctions[i];
-        if !a.settled {
+        if !self.auctions[i].settled {
             return Err(Error::NotSettled);
         }
-        let (price, bps) = (a.price, a.bps);
-        let b = a.bids.iter_mut().find(|b| b.bidder == bidder).ok_or(Error::NoBid)?;
-        if b.claimed {
+        let j = self.auctions[i].bids.iter().position(|b| b.bidder == bidder).ok_or(Error::NoBid)?;
+        Ok((i, j))
+    }
+
+    fn claim_units(&mut self, id: u64, bidder: usize) -> Result<i128, Error> {
+        let (i, j) = self.bid_mut(id, bidder)?;
+        let b = &mut self.auctions[i].bids[j];
+        if b.units_claimed {
             return Err(Error::Claimed);
         }
-        b.claimed = true;
-        let mut pay = b.deposit - b.won * price;
-        if !b.revealed {
-            pay -= forfeit_of(b.deposit, bps);
-        }
+        b.units_claimed = true;
         let lot = b.won;
-        self.pay_out(bidder, lot, pay);
+        self.pay_out(bidder, lot, 0);
+        Ok(lot)
+    }
+
+    fn claim_refund(&mut self, id: u64, bidder: usize) -> Result<i128, Error> {
+        let (i, j) = self.bid_mut(id, bidder)?;
+        let a = &mut self.auctions[i];
+        let (price, bps, unit) = (a.price, a.bps, a.unit);
+        let b = &mut a.bids[j];
+        if b.refund_claimed {
+            return Err(Error::Claimed);
+        }
+        b.refund_claimed = true;
+        let pay = if b.revealed { b.deposit - pay_for(b.won, price, unit) } else { b.deposit - forfeit(b.deposit, bps) };
+        self.pay_out(bidder, 0, pay);
+        Ok(pay)
+    }
+
+    fn claim(&mut self, id: u64, bidder: usize) -> Result<(i128, i128), Error> {
+        let (i, j) = self.bid_mut(id, bidder)?;
+        let b = &self.auctions[i].bids[j];
+        if b.units_claimed && b.refund_claimed {
+            return Err(Error::Claimed);
+        }
+        let (uc, rc) = (b.units_claimed, b.refund_claimed);
+        let lot = if uc { 0 } else { self.claim_units(id, bidder)? };
+        let pay = if rc { 0 } else { self.claim_refund(id, bidder)? };
         Ok((lot, pay))
     }
 
@@ -272,9 +346,10 @@ impl Model {
             return Err(Error::Claimed);
         }
         a.seller_claimed = true;
-        let (seller, lot, pay) = (a.seller, a.supply - a.sold, a.sold * a.price);
-        self.pay_out(seller, lot, pay);
-        Ok((lot, pay))
+        let proceeds: i128 = a.bids.iter().filter(|b| b.won > 0).map(|b| pay_for(b.won, a.price, a.unit)).sum();
+        let (seller, lot) = (a.seller, a.supply - a.sold);
+        self.pay_out(seller, lot, proceeds);
+        Ok((lot, proceeds))
     }
 
     fn pay_out(&mut self, who: usize, lot: i128, pay: i128) {
@@ -302,13 +377,15 @@ fn run(ops: Vec<Op>) {
     for a in 0..ACTORS {
         m.wallet[a] = [LOT0, PAY0];
     }
+    let one = |x: usize| SVec::from_array(&w.env, [actors[x].clone()]);
     for (step, op) in ops.iter().enumerate() {
         match op.clone() {
-            Op::Create { seller, supply, reserve, min_q, min_dep, bps, allowlist, cw, rw } => {
+            Op::Create { seller, supply, unit, reserve, min_q, min_dep, bps, allowlist, cw, rw } => {
                 let t = Terms {
                     lot_token: w.lot.clone(),
                     pay_token: w.pay.clone(),
                     supply,
+                    lot_unit: unit,
                     reserve,
                     min_quantity: min_q,
                     min_deposit: min_dep,
@@ -318,11 +395,15 @@ fn run(ops: Vec<Op>) {
                     reveal_ledgers: rw,
                 };
                 let got = unwrap(w.tb.try_create(&actors[seller], &t)).map(|_| ());
-                assert_eq!(got, m.create(seller, supply, reserve, min_q, min_dep, bps, allowlist, cw, rw), "step {step}: {op:?}");
+                assert_eq!(got, m.create(seller, supply, unit, reserve, min_q, min_dep, bps, allowlist, cw, rw), "step {step}: {op:?}");
             }
             Op::Approve { auction, bidder } => {
-                let got = unwrap(w.tb.try_approve(&auction, &SVec::from_array(&w.env, [actors[bidder].clone()])));
+                let got = unwrap(w.tb.try_approve(&auction, &one(bidder)));
                 assert_eq!(got, m.approve(auction, bidder), "step {step}: {op:?}");
+            }
+            Op::Revoke { auction, bidder } => {
+                let got = unwrap(w.tb.try_revoke(&auction, &one(bidder)));
+                assert_eq!(got, m.revoke(auction, bidder), "step {step}: {op:?}");
             }
             Op::Commit { auction, bidder, q, p, extra, salt } => {
                 let deposit = q * p + extra;
@@ -349,6 +430,14 @@ fn run(ops: Vec<Op>) {
             Op::Settle { auction } => {
                 let got = unwrap(w.tb.try_settle(&auction));
                 assert_eq!(got, m.settle(auction), "step {step}: {op:?}");
+            }
+            Op::ClaimUnits { auction, bidder } => {
+                let got = unwrap(w.tb.try_claim_units(&auction, &actors[bidder]));
+                assert_eq!(got, m.claim_units(auction, bidder), "step {step}: {op:?}");
+            }
+            Op::ClaimRefund { auction, bidder } => {
+                let got = unwrap(w.tb.try_claim_refund(&auction, &actors[bidder]));
+                assert_eq!(got, m.claim_refund(auction, bidder), "step {step}: {op:?}");
             }
             Op::Claim { auction, bidder } => {
                 let got = unwrap(w.tb.try_claim(&auction, &actors[bidder]));
@@ -387,6 +476,9 @@ fn check(w: &World, m: &Model, actors: &[Address], tokens: &[Address; 2], step: 
         assert!(w.tb.book(&id).len() <= BOOK_MAX);
         if ma.settled {
             assert_eq!((a.sold, a.price), (ma.sold, ma.price), "step {step}: result {i}");
+        }
+        for x in 0..ACTORS {
+            assert_eq!(w.tb.approved(&id, &actors[x]), ma.allowlist && ma.approved.contains(&x), "step {step}: approval {i}/{x}");
         }
         assert!(a.owed_pay >= 0 && a.owed_lot >= 0, "step {step}: auction {i} owes a negative amount");
         owed_pay += a.owed_pay;

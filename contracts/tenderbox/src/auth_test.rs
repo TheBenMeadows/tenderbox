@@ -63,6 +63,15 @@ fn every_entry_point_checks_the_right_address() {
     assert!(w.tb.try_approve(&id, &list).is_err());
     w.env.mock_all_auths();
 
+    // revoke: only the auction's seller.
+    let gone = Vec::from_array(&w.env, [mallory.clone()]);
+    only(&w, &mallory, "revoke", (id, gone.clone()).into_val(&w.env));
+    assert!(w.tb.try_revoke(&id, &gone).is_err());
+    assert!(w.tb.approved(&id, &mallory));
+    w.env.mock_all_auths();
+    w.tb.revoke(&id, &gone);
+    assert_root_auth(&w, &seller, "revoke");
+
     // commit: the bidder.
     let c = w.tb.commitment(&id, &alice, &2, &5, &w.salt(1));
     only(&w, &mallory, "commit", (id, alice.clone(), c.clone(), 10i128).into_val(&w.env));
@@ -86,13 +95,21 @@ fn every_entry_point_checks_the_right_address() {
     w.tb.settle(&id);
     assert_eq!(w.env.auths().len(), 0);
 
-    // claim: only the bidder can collect its own payout.
+    // claim, claim_units, claim_refund: only the bidder can collect its own
+    // payout.
     only(&w, &mallory, "claim", (id, alice.clone()).into_val(&w.env));
     assert!(w.tb.try_claim(&id, &alice).is_err());
-    assert!(!w.tb.bid(&id, &alice).claimed);
+    only(&w, &mallory, "claim_units", (id, alice.clone()).into_val(&w.env));
+    assert!(w.tb.try_claim_units(&id, &alice).is_err());
+    only(&w, &mallory, "claim_refund", (id, alice.clone()).into_val(&w.env));
+    assert!(w.tb.try_claim_refund(&id, &alice).is_err());
+    let b = w.tb.bid(&id, &alice);
+    assert!(!b.units_claimed && !b.refund_claimed);
     w.env.mock_all_auths();
-    assert_eq!(w.tb.claim(&id, &alice), (2, 8));
-    assert_root_auth(&w, &alice, "claim");
+    assert_eq!(w.tb.claim_units(&id, &alice), 2);
+    assert_root_auth(&w, &alice, "claim_units");
+    assert_eq!(w.tb.claim_refund(&id, &alice), 8);
+    assert_root_auth(&w, &alice, "claim_refund");
 
     // claim_seller: only the seller.
     only(&w, &mallory, "claim_seller", (id,).into_val(&w.env));
@@ -101,6 +118,25 @@ fn every_entry_point_checks_the_right_address() {
     w.env.mock_all_auths();
     assert_eq!(w.tb.claim_seller(&id), (3, 2));
     assert_root_auth(&w, &seller, "claim_seller");
+}
+
+#[test]
+fn combined_claim_checks_the_bidder() {
+    let w = World::new();
+    let seller = w.actor(5, 0);
+    let alice = w.actor(0, 1_000);
+    let mallory = w.actor(0, 1_000);
+    let id = w.tb.create(&seller, &w.terms(5, 1, 3, 2));
+    w.bid(id, &alice, 2, 5, 10, 1);
+    w.advance(4);
+    w.tb.reveal(&id, &alice, &2, &5, &w.salt(1));
+    w.advance(3);
+    w.tb.settle(&id);
+    only(&w, &mallory, "claim", (id, alice.clone()).into_val(&w.env));
+    assert!(w.tb.try_claim(&id, &alice).is_err());
+    w.env.mock_all_auths();
+    assert_eq!(w.tb.claim(&id, &alice), (2, 8));
+    assert_root_auth(&w, &alice, "claim");
 }
 
 /// With no authorization mocked at all, every state-changing call except
@@ -127,5 +163,7 @@ fn calls_without_any_authorization_fail() {
     w.env.mock_auths(&[]);
     w.tb.settle(&id);
     assert!(w.tb.try_claim(&id, &alice).is_err());
+    assert!(w.tb.try_claim_units(&id, &alice).is_err());
+    assert!(w.tb.try_claim_refund(&id, &alice).is_err());
     assert!(w.tb.try_claim_seller(&id).is_err());
 }

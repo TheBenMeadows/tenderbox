@@ -12,6 +12,7 @@ import * as sdk from "@stellar/stellar-sdk";
 import * as tb from "./tenderbox.js";
 import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -43,6 +44,28 @@ if (inline) {
   }
 }
 check("index.html module script parses", parses);
+
+// Error codes are shown by name.
+check("contract errors are named", tb.explain(new Error("HostError: Error(Contract, #21)")).startsWith("NotApproved:"));
+check("every contract error has a name", Array.from({ length: 27 }, (_, i) => tb.ERRORS[i + 1]).every(Boolean));
+// The page rounds a bid's cost up, like the contract.
+check("cost rounds up", tb.cost(4n, 2n, 3n) === 3n && tb.cost(3n, 2n, 3n) === 2n);
+
+// Subresource Integrity: the hashes in index.html match what the CDNs serve,
+// and the page loads nothing else from outside its own folder.
+const scripts = [...html.matchAll(/<script src="([^"]+)" integrity="([^"]+)" crossorigin="anonymous"><\/script>/g)];
+check("both CDN scripts carry an integrity hash", scripts.length === 2);
+for (const [, url, integrity] of scripts) {
+  try {
+    const body = Buffer.from(await (await fetch(url)).arrayBuffer());
+    const want = "sha384-" + createHash("sha384").update(body).digest("base64");
+    check("integrity hash matches " + url.split("/").slice(-3).join("/"), want === integrity);
+  } catch (e) {
+    check("fetch " + url, false, String(e));
+  }
+}
+const absolute = [...html.matchAll(/(?:src|href)="([^"]+)"/g)].map((m) => m[1]).filter((u) => !u.startsWith("./") && !scripts.some((x) => x[1] === u));
+check("every other URL in the page is relative", absolute.length === 0, absolute.join(" "));
 
 const contract = process.argv[2] || process.env.TENDERBOX_CONTRACT;
 if (contract) {

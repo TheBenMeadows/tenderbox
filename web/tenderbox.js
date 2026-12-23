@@ -80,6 +80,8 @@ export function args(sdk, name, v) {
       return [u64(v.id)];
     case "bid":
     case "claim":
+    case "claim_units":
+    case "claim_refund":
     case "approved":
       return [u64(v.id), addr(v.bidder)];
     case "commit":
@@ -95,6 +97,19 @@ export function args(sdk, name, v) {
   }
 }
 
+// Retries a call that the RPC refused because it was busy.
+export async function retry(fn, tries = 5) {
+  for (let i = 1; ; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      const busy = /queue full|retry later|429|503/i.test(String((e && e.message) || JSON.stringify(e)));
+      if (!busy || i >= tries) throw e;
+      await new Promise((r) => setTimeout(r, 3000 * i));
+    }
+  }
+}
+
 function server(sdk, net) {
   return new sdk.rpc.Server(net.rpcUrl, { allowHttp: net.rpcUrl.startsWith("http://") });
 }
@@ -107,7 +122,7 @@ export async function read(sdk, net, contractId, name, v = {}) {
     .addOperation(new sdk.Contract(contractId).call(name, ...args(sdk, name, v)))
     .setTimeout(30)
     .build();
-  const sim = await server(sdk, net).simulateTransaction(tx);
+  const sim = await retry(() => server(sdk, net).simulateTransaction(tx));
   if (sdk.rpc.Api.isSimulationError(sim)) throw new Error(sim.error);
   return sdk.scValToNative(sim.result.retval);
 }
@@ -122,7 +137,7 @@ export async function send(sdk, net, contractId, source, name, v, sign) {
     .addOperation(new sdk.Contract(contractId).call(name, ...args(sdk, name, v)))
     .setTimeout(120)
     .build();
-  const prepared = await rpc.prepareTransaction(tx);
+  const prepared = await retry(() => rpc.prepareTransaction(tx));
   const signedXdr = await sign(prepared.toXDR());
   const signed = sdk.TransactionBuilder.fromXDR(signedXdr, net.passphrase);
   const sent = await rpc.sendTransaction(signed);
@@ -151,4 +166,53 @@ export function parseAmount(text) {
   const m = /^\s*(\d+)(?:\.(\d{0,7}))?\s*$/.exec(text);
   if (!m) throw new Error("enter an amount like 6 or 2.5 (at most 7 decimals)");
   return BigInt(m[1]) * UNIT + BigInt((m[2] || "").padEnd(7, "0"));
+}
+
+// Payment base units for `quantity` lot base units at `price` per
+// `lotUnit` lot base units, rounded up, as the contract computes it.
+export function cost(quantity, price, lotUnit) {
+  const x = BigInt(quantity) * BigInt(price);
+  const u = BigInt(lotUnit);
+  return x / u + (x % u === 0n ? 0n : 1n);
+}
+
+// Contract error codes (the Error enum in contracts/tenderbox/src/lib.rs).
+export const ERRORS = {
+  1: ["NoAuction", "There is no auction with this id."],
+  2: ["BadSupply", "The supply must be at least 1."],
+  3: ["BadReserve", "The reserve must be at least 1, and the smallest bid's cost must fit."],
+  4: ["BadWindows", "The commit or reveal window is too short or too long."],
+  5: ["SameToken", "The lot token and the payment token must differ."],
+  6: ["NotCommitPhase", "The auction is not taking sealed bids now."],
+  7: ["NotRevealPhase", "The auction is not in its reveal window now."],
+  8: ["NotEnded", "The reveal window has not ended yet."],
+  9: ["Settled", "The auction is already settled."],
+  10: ["SellerBid", "The seller cannot bid on its own auction."],
+  11: ["AlreadyBid", "This address already has a bid on this auction."],
+  12: ["LowDeposit", "The deposit is below the auction's minimum."],
+  13: ["BadMinQuantity", "The minimum quantity does not fit the supply."],
+  14: ["NoBid", "This address has no bid on this auction."],
+  15: ["Revealed", "This bid is already revealed."],
+  16: ["BadQuantity", "The quantity is below the minimum or above the supply."],
+  17: ["BadPrice", "The price must be at least 1 base unit."],
+  18: ["HashMismatch", "The quantity, price and salt do not match the commitment."],
+  19: ["OverDeposit", "The bid costs more than its deposit."],
+  20: ["BadForfeit", "The forfeit must be between 1 and 10000 basis points."],
+  21: ["NotApproved", "The seller has not approved this address for this auction."],
+  22: ["NoAllowlist", "This auction has no allowlist."],
+  23: ["NotSettled", "The auction is not settled yet."],
+  24: ["Claimed", "This has already been claimed."],
+  25: ["TokenMismatch", "The token moved a different amount than asked."],
+  26: ["BadMinDeposit", "The minimum deposit must be at least 1."],
+  27: ["BadLotUnit", "The lot unit must be at least 1."],
+};
+
+// Turns an error from the SDK or the RPC into a readable message, naming the
+// contract error when there is one.
+export function explain(e) {
+  const text = String((e && e.message) || e);
+  const m = /Error\(Contract, #(\d+)\)/.exec(text);
+  if (m && ERRORS[m[1]]) return `${ERRORS[m[1]][0]}: ${ERRORS[m[1]][1]}`;
+  if (/Cannot convert .* to a BigInt/.test(text)) return "Enter whole numbers for ids and amounts.";
+  return text;
 }

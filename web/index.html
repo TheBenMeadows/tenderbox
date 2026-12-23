@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tenderbox</title>
-<script src="https://cdn.jsdelivr.net/npm/@stellar/stellar-sdk@17.4.0/dist/stellar-sdk.min.js"></script>
-<script src="https://unpkg.com/@stellar/varial-sdk@7.0.0/build/index.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@stellar/stellar-sdk@17.4.0/dist/stellar-sdk.min.js" integrity="sha384-XFLlFedMV0w1RG+x1e/VrR49BGtuDQzvn5/guUY+sDYOP/+yiKIVgBn8OuTH/eye" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/@stellar/varial-sdk@7.0.0/build/index.min.js" integrity="sha384-lzvSjmEw9dH/7dv1rpOH1AVh8Mf27+S6hwGF2mUlWb/1n40fO8rKqJWc8HascKd7" crossorigin="anonymous"></script>
 <style>
   :root {
     --bg: #f7f6f2; --fg: #1d1d1b; --muted: #6b6a64; --line: #d9d6cc;
@@ -17,7 +17,7 @@
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--fg);
-    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; overflow-wrap: anywhere; }
   main { max-width: 760px; margin: 0 auto; padding: 24px 16px 64px; }
   h1 { font-size: 22px; margin: 0 0 4px; }
   h2 { font-size: 16px; margin: 0 0 12px; }
@@ -67,11 +67,11 @@
   <section>
     <h2>1. Commit a sealed bid</h2>
     <div class="row">
-      <div><label for="qty">Quantity (lot tokens)</label><input id="qty" value="1"></div>
-      <div><label for="price">Price per token (whole payment tokens)</label><input id="price" value="2" inputmode="numeric"></div>
-      <div><label for="deposit">Deposit (payment tokens)</label><input id="deposit" value="10"></div>
+      <div><label for="qty">Quantity (lot tokens)</label><input id="qty" value="100"></div>
+      <div><label for="price">Price per lot token (payment tokens, e.g. 0.985)</label><input id="price" value="0.985" inputmode="decimal"></div>
+      <div><label for="deposit">Deposit (payment tokens)</label><input id="deposit" value="100"></div>
     </div>
-    <p class="note">The deposit must cover quantity times price. Deposit more to hide the size of your bid. The commitment and the random salt are made in this page; nothing about your bid leaves the browser until you reveal.</p>
+    <p class="note">The deposit must cover the bid's cost, quantity times price rounded up to the payment token's smallest unit. Deposit more to hide the size of your bid. The commitment and the random salt are made in this page; nothing about your bid leaves the browser until you reveal.</p>
     <button id="seal">Seal bid and save bid file</button>
     <button id="commit" disabled>Send commit</button>
     <p class="note mono" id="sealed"></p>
@@ -82,14 +82,16 @@
     <label for="bidfile">Bid file saved at commit</label>
     <input id="bidfile" type="file" accept="application/json">
     <button id="reveal">Send reveal</button>
-    <p class="note">If you do not reveal during the reveal window, your bid cannot win and the auction's forfeit share of your deposit is locked.</p>
+    <p class="note">If you do not reveal during the reveal window, your bid cannot win and the auction's forfeit share of your deposit is locked for good.</p>
   </section>
 
   <section>
     <h2>3. Settle and claim</h2>
     <button id="settle" class="plain">Settle</button>
-    <button id="claim">Claim my payout</button>
+    <button id="claimRefund">Claim my refund</button>
+    <button id="claimUnits">Claim my units</button>
     <button id="claimSeller" class="plain">Claim as seller</button>
+    <p class="note">The refund (payment token) and the units (lot token) are claimed separately, so a refund never waits for the issuer to authorize you for the lot token.</p>
   </section>
 
   <section>
@@ -102,13 +104,14 @@
 import * as tb from "./tenderbox.js";
 
 // Deployed by scripts/testnet-demo.sh; replace with your own contract id.
-const DEFAULT_CONTRACT = "CDRUR7BXUNQXG6WCRDH7D7BF7CKCR63IY3BQUIXNLISCEMFJCOHBVVKN";
+const DEFAULT_CONTRACT = "CBXQLWCGS4LEYX5KFUASXYCRRDINM32MAF6KTAQQ27KAIPR3SOOI5KF5";
 const sdk = window.StellarSdk;
 const wallet = window.freighterApi;
 const net = tb.TESTNET;
 const $ = (id) => document.getElementById(id);
 let me = null;
 let sealed = null;
+let lotUnit = null;
 
 $("contract").value = new URLSearchParams(location.search).get("contract") || DEFAULT_CONTRACT;
 
@@ -142,7 +145,13 @@ async function connect() {
   const r = await wallet.requestAccess();
   if (r.error) throw new Error(r.error.message || String(r.error));
   me = r.address;
-  $("who").textContent = "Connected as " + me + ". Make sure the wallet is set to Testnet.";
+  const n = wallet.getNetwork ? await wallet.getNetwork() : {};
+  if (n.networkPassphrase && n.networkPassphrase !== net.passphrase) {
+    $("who").textContent = "Connected as " + me + ", but the wallet is on " + (n.network || "another network") + ". Switch it to Testnet.";
+    log("wallet is not on testnet", "bad");
+    return;
+  }
+  $("who").textContent = "Connected as " + me + " on Testnet.";
   log("connected " + me);
 }
 
@@ -168,19 +177,22 @@ async function load() {
   row(v, "Seller", a.seller);
   row(v, "Lot token", t.lot_token);
   row(v, "Payment token", t.pay_token);
-  row(v, "Supply", tb.fmt(t.supply));
-  row(v, "Reserve per token", String(t.reserve));
-  row(v, "Smallest quantity", tb.fmt(t.min_quantity));
-  row(v, "Smallest deposit", tb.fmt(a.deposit_floor));
-  row(v, "Forfeit if not revealed", (t.forfeit_bps / 100) + "%");
+  lotUnit = BigInt(t.lot_unit);
+  row(v, "Supply", tb.fmt(t.supply) + " lot tokens");
+  row(v, "Prices quoted per", lotUnit === tb.UNIT ? "1 lot token" : `${t.lot_unit} lot base units`);
+  row(v, "Reserve", tb.fmt(t.reserve) + " payment tokens");
+  row(v, "Smallest quantity", tb.fmt(t.min_quantity) + " lot tokens");
+  row(v, "Smallest deposit", tb.fmt(a.deposit_floor) + " payment tokens");
+  row(v, "Forfeit if not revealed", (t.forfeit_bps / 100) + "% of the deposit, locked for good");
   row(v, "Approved bidders only", t.allowlist ? "yes" : "no");
   row(v, "Commits through ledger", String(a.commit_end));
   row(v, "Reveals through ledger", String(a.reveal_end));
   row(v, "Bids committed", String(a.bid_count));
   row(v, "Revealed bids in the book", String(book.length));
   if (a.settled) {
-    row(v, "Sold", tb.fmt(a.sold));
-    row(v, "Clearing price per token", String(a.price));
+    row(v, "Sold", tb.fmt(a.sold) + " lot tokens");
+    row(v, "Clearing price", tb.fmt(a.price) + " payment tokens");
+    row(v, "Seller proceeds", tb.fmt(a.proceeds) + " payment tokens");
   }
   if (me) {
     if (t.allowlist) {
@@ -189,7 +201,7 @@ async function load() {
     }
     try {
       const b = await tb.read(sdk, net, contractId(), "bid", { id, bidder: me });
-      row(v, "Your bid", `deposit ${tb.fmt(b.deposit)}, ${b.revealed ? "revealed" : "sealed"}${b.claimed ? ", claimed" : ""}`);
+      row(v, "Your bid", `deposit ${tb.fmt(b.deposit)}, ${b.revealed ? "revealed" : "sealed"}${b.refund_claimed ? ", refund claimed" : ""}${b.units_claimed ? ", units claimed" : ""}`);
     } catch {
       row(v, "Your bid", "none");
     }
@@ -208,10 +220,12 @@ function download(name, text) {
 async function seal() {
   if (!me) throw new Error("connect a wallet first");
   const id = auctionId();
+  if (lotUnit === null) await load();
   const quantity = tb.parseAmount($("qty").value);
-  const price = BigInt($("price").value.trim());
+  const price = tb.parseAmount($("price").value);
   const deposit = tb.parseAmount($("deposit").value);
-  if (quantity * price > deposit) throw new Error("the deposit does not cover quantity times price");
+  const need = tb.cost(quantity, price, lotUnit);
+  if (need > deposit) throw new Error(`the deposit must be at least ${tb.fmt(need)} for this bid`);
   const salt = tb.randomSalt();
   const c = await tb.commitment(id, me, quantity, price, salt);
   sealed = { contract: contractId(), id: id.toString(), bidder: me, quantity: quantity.toString(),
@@ -241,6 +255,8 @@ async function reveal() {
   const bid = f ? JSON.parse(await f.text()) : sealed;
   if (!bid) throw new Error("choose the bid file you saved at commit");
   if (bid.bidder !== me) throw new Error("this bid file belongs to " + bid.bidder);
+  if (bid.contract !== contractId()) throw new Error("this bid file is for contract " + bid.contract);
+  if (bid.id !== auctionId().toString()) throw new Error("this bid file is for auction " + bid.id);
   const check = await tb.commitment(BigInt(bid.id), bid.bidder, BigInt(bid.quantity), BigInt(bid.price), bid.salt);
   if (check !== bid.commitment) throw new Error("the bid file does not match its commitment");
   await call("reveal", "reveal", { id: BigInt(bid.id), bidder: me, quantity: bid.quantity, price: bid.price, salt: bid.salt });
@@ -248,7 +264,7 @@ async function reveal() {
 
 function on(id, fn) {
   $(id).addEventListener("click", async () => {
-    try { await fn(); } catch (e) { log(String(e.message || e), "bad"); }
+    try { await fn(); } catch (e) { log(tb.explain(e), "bad"); }
   });
 }
 
@@ -258,7 +274,8 @@ on("seal", seal);
 on("commit", () => call("commit", "commit", { id: BigInt(sealed.id), bidder: me, commitment: sealed.commitment, deposit: sealed.deposit }));
 on("reveal", reveal);
 on("settle", () => call("settle", "settle", { id: auctionId() }));
-on("claim", () => call("claim", "claim", { id: auctionId(), bidder: me }));
+on("claimRefund", () => call("claim refund", "claim_refund", { id: auctionId(), bidder: me }));
+on("claimUnits", () => call("claim units", "claim_units", { id: auctionId(), bidder: me }));
 on("claimSeller", () => call("claim as seller", "claim_seller", { id: auctionId() }));
 </script>
 </body>

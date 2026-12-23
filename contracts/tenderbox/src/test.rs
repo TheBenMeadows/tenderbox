@@ -45,16 +45,18 @@ impl<'a> World<'a> {
         a
     }
 
-    /// Terms with no minimums beyond 1, no forfeit and no allowlist.
+    /// Terms priced per base unit (lot_unit 1), minimums of 1, the smallest
+    /// forfeit (1 basis point) and no allowlist.
     pub fn terms(&self, supply: i128, reserve: i128, cw: u32, rw: u32) -> Terms {
         Terms {
             lot_token: self.lot.clone(),
             pay_token: self.pay.clone(),
             supply,
+            lot_unit: 1,
             reserve,
             min_quantity: 1,
             min_deposit: 1,
-            forfeit_bps: 0,
+            forfeit_bps: 1,
             allowlist: false,
             commit_ledgers: cw,
             reveal_ledgers: rw,
@@ -285,6 +287,25 @@ fn refusals() {
     assert_eq!(bad(&|x| x.supply = BOOK_MAX as i128), Err(Ok(Error::BadMinQuantity)));
     assert_eq!(bad(&|x| x.min_deposit = 0), Err(Ok(Error::BadMinDeposit)));
     assert_eq!(bad(&|x| x.forfeit_bps = 10_001), Err(Ok(Error::BadForfeit)));
+    assert_eq!(bad(&|x| x.forfeit_bps = 0), Err(Ok(Error::BadForfeit)));
+    assert_eq!(bad(&|x| x.lot_unit = 0), Err(Ok(Error::BadLotUnit)));
+    // reserve * min_quantity overflows an i128.
+    assert_eq!(
+        bad(&|x| {
+            x.supply = 1 << 40;
+            x.min_quantity = 1 << 40;
+            x.reserve = 1 << 100;
+        }),
+        Err(Ok(Error::BadReserve))
+    );
+    // min_quantity * 99 overflows an i128.
+    assert_eq!(
+        bad(&|x| {
+            x.supply = i128::MAX;
+            x.min_quantity = i128::MAX / 50;
+        }),
+        Err(Ok(Error::BadMinQuantity))
+    );
     assert_eq!(bad(&|x| x.commit_ledgers = 0), Err(Ok(Error::BadWindows)));
     assert_eq!(bad(&|x| x.reveal_ledgers = 1_000_001), Err(Ok(Error::BadWindows)));
     assert_eq!(bad(&|x| x.pay_token = w.lot.clone()), Err(Ok(Error::SameToken)));
@@ -379,9 +400,10 @@ fn copied_commitment_cannot_be_revealed_by_another_bidder() {
     assert_eq!(w.tb.try_reveal(&id, &b, &1, &10, &w.salt(1)), Err(Ok(Error::HashMismatch)));
 }
 
-/// A claim whose transfer fails changes nothing and can be retried.
+/// A winner the issuer will not authorize for the lot token can still take
+/// its payment-token refund; its units wait until it is authorized.
 #[test]
-fn failed_claim_keeps_the_credit() {
+fn refund_does_not_wait_for_lot_authorization() {
     let w = World::new();
     let seller = w.actor(1, 0);
     let a = w.actor(0, 100);
@@ -393,12 +415,177 @@ fn failed_claim_keeps_the_credit() {
     w.tb.settle(&id);
     let sac = StellarAssetClient::new(&w.env, &w.lot);
     sac.set_authorized(&a, &false);
+    assert!(w.tb.try_claim_units(&id, &a).is_err());
     assert!(w.tb.try_claim(&id, &a).is_err());
-    assert!(!w.tb.bid(&id, &a).claimed);
-    assert_eq!(w.tb.owed(&w.pay), 20);
+    assert!(!w.tb.bid(&id, &a).units_claimed);
+    assert_eq!(w.tb.claim_refund(&id, &a), 19);
+    assert_eq!(w.bal(&w.pay, &a), 99);
+    assert_eq!(w.tb.try_claim_refund(&id, &a), Err(Ok(Error::Claimed)));
     sac.set_authorized(&a, &true);
-    assert_eq!(w.tb.claim(&id, &a), (1, 19));
+    assert_eq!(w.tb.claim(&id, &a), (1, 0));
     assert_eq!(w.bal(&w.lot, &a), 1);
+    assert_eq!(w.tb.try_claim(&id, &a), Err(Ok(Error::Claimed)));
+    assert_eq!(w.tb.try_claim_units(&id, &a), Err(Ok(Error::Claimed)));
+    w.check_conservation();
+}
+
+/// Prices quoted per whole token: a 7-decimal bill sold at 0.985 per unit.
+#[test]
+fn fixed_point_prices_for_a_bill_sale() {
+    let w = World::new();
+    let unit: i128 = 10_000_000;
+    let seller = w.actor(1_000 * unit, 0);
+    let a = w.actor(0, 10_000 * unit);
+    let b = w.actor(0, 10_000 * unit);
+    let c = w.actor(0, 10_000 * unit);
+    let mut x = w.terms(1_000 * unit, 9_700_000, 2, 2);
+    x.lot_unit = unit;
+    x.min_quantity = 100 * unit;
+    let id = w.tb.create(&seller, &x);
+    // The floor is 100 units at the 0.97 reserve.
+    assert_eq!(w.tb.auction(&id).deposit_floor, 97 * unit);
+    w.bid(id, &a, 400 * unit, 9_950_000, 400 * unit, 1); // 0.995
+    w.bid(id, &b, 500 * unit, 9_875_000, 500 * unit, 2); // 0.9875
+    w.bid(id, &c, 300 * unit, 9_850_000, 300 * unit, 3); // 0.985
+    w.advance(3);
+    w.tb.reveal(&id, &a, &(400 * unit), &9_950_000, &w.salt(1));
+    w.tb.reveal(&id, &b, &(500 * unit), &9_875_000, &w.salt(2));
+    w.tb.reveal(&id, &c, &(300 * unit), &9_850_000, &w.salt(3));
+    w.advance(2);
+    w.tb.settle(&id);
+    let au = w.tb.auction(&id);
+    // a and b fill 900; c gets the last 100 of its 300 and sets 0.985.
+    assert_eq!((au.sold, au.price), (1_000 * unit, 9_850_000));
+    assert_eq!(au.proceeds, 985 * unit);
+    assert_eq!(w.tb.claim(&id, &a), (400 * unit, 400 * unit - 394 * unit));
+    assert_eq!(w.tb.claim(&id, &b), (500 * unit, 500 * unit - 4_925 * unit / 10));
+    assert_eq!(w.tb.claim(&id, &c), (100 * unit, 300 * unit - 985 * unit / 10));
+    assert_eq!(w.tb.claim_seller(&id), (0, 985 * unit));
+    assert_eq!(w.tb.owed(&w.pay), 0);
+    w.check_conservation();
+}
+
+/// Each winner pays its exact cost rounded up to a whole payment base unit;
+/// the seller's proceeds are the sum of those payments, so the dust goes to
+/// the seller and nothing is created or lost.
+#[test]
+fn rounding_goes_to_the_seller_and_conserves_tokens() {
+    let w = World::new();
+    let seller = w.actor(10, 0);
+    let a = w.actor(0, 100);
+    let b = w.actor(0, 100);
+    let mut x = w.terms(10, 1, 2, 2);
+    x.lot_unit = 3;
+    let id = w.tb.create(&seller, &x);
+    // 4 units at 2 per 3 units cost ceil(8 / 3) = 3; 7 at 2 cost ceil(14 / 3) = 5.
+    w.bid(id, &a, 4, 2, 3, 1);
+    w.bid(id, &b, 7, 2, 4, 2);
+    w.advance(3);
+    w.tb.reveal(&id, &a, &4, &2, &w.salt(1));
+    // A deposit one below the rounded-up cost is refused.
+    assert_eq!(w.tb.try_reveal(&id, &b, &7, &2, &w.salt(2)), Err(Ok(Error::OverDeposit)));
+    w.advance(2);
+    w.tb.settle(&id);
+    let au = w.tb.auction(&id);
+    assert_eq!((au.sold, au.price), (4, 1));
+    // a pays ceil(4 * 1 / 3) = 2 at the reserve of 1 per 3 units.
+    assert_eq!(au.proceeds, 2);
+    assert_eq!(w.tb.claim(&id, &a), (4, 1));
+    assert_eq!(w.tb.claim(&id, &b), (0, 4));
+    assert_eq!(w.tb.claim_seller(&id), (6, 2));
+    w.check_conservation();
+
+    let id = w.tb.create(&w.actor(10, 0), &x);
+    let c = w.actor(0, 100);
+    let d = w.actor(0, 100);
+    w.bid(id, &c, 4, 2, 3, 3);
+    w.bid(id, &d, 7, 2, 5, 4);
+    w.advance(3);
+    w.tb.reveal(&id, &c, &4, &2, &w.salt(3));
+    w.tb.reveal(&id, &d, &7, &2, &w.salt(4));
+    w.advance(2);
+    w.tb.settle(&id);
+    let au = w.tb.auction(&id);
+    // c fills 4, d gets 6 of 7 and sets the price of 2 per 3 units.
+    assert_eq!((au.sold, au.price), (10, 2));
+    // c: ceil(8 / 3) = 3, d: ceil(12 / 3) = 4; exact total 20 / 3 = 6.67.
+    assert_eq!(au.proceeds, 7);
+    assert_eq!(w.tb.claim(&id, &c), (4, 0));
+    assert_eq!(w.tb.claim(&id, &d), (6, 1));
+    w.check_conservation();
+}
+
+#[test]
+fn approval_is_per_auction() {
+    let w = World::new();
+    let seller = w.actor(10, 0);
+    let a = w.actor(0, 1_000);
+    let mut x = w.terms(5, 1, 3, 2);
+    x.allowlist = true;
+    let one = w.tb.create(&seller, &x);
+    let two = w.tb.create(&seller, &x);
+    w.tb.approve(&one, &Vec::from_array(&w.env, [a.clone()]));
+    assert!(w.tb.approved(&one, &a));
+    assert!(!w.tb.approved(&two, &a));
+    let c = w.tb.commitment(&two, &a, &1, &5, &w.salt(1));
+    assert_eq!(w.tb.try_commit(&two, &a, &c, &5), Err(Ok(Error::NotApproved)));
+    w.bid(one, &a, 1, 5, 5, 1);
+}
+
+/// An approval made at the start of a long commit window still works at the
+/// end of it.
+#[test]
+fn approvals_stay_live_through_a_long_commit_window() {
+    let w = World::new();
+    let seller = w.actor(5, 0);
+    let a = w.actor(0, 1_000);
+    let mut x = w.terms(5, 1, 300_000, 10);
+    x.allowlist = true;
+    let id = w.tb.create(&seller, &x);
+    w.tb.approve(&id, &Vec::from_array(&w.env, [a.clone()]));
+    let tb = w.tb.address.clone();
+    let reveal_end = w.tb.auction(&id).reveal_end;
+    w.env.as_contract(&tb, || {
+        let ttl = w.env.storage().persistent().get_ttl(&Key::Approved(id, a.clone()));
+        assert!(ttl >= reveal_end - w.env.ledger().sequence() + CLAIM_GRACE);
+    });
+    w.advance(299_000);
+    w.bid(id, &a, 1, 5, 5, 1);
+}
+
+#[test]
+fn revoke_only_before_the_bidder_commits() {
+    let w = World::new();
+    let seller = w.actor(10, 0);
+    let a = w.actor(0, 1_000);
+    let b = w.actor(0, 1_000);
+    let mut x = w.terms(5, 1, 3, 2);
+    x.allowlist = true;
+    let id = w.tb.create(&seller, &x);
+    let both = Vec::from_array(&w.env, [a.clone(), b.clone()]);
+    w.tb.approve(&id, &both);
+    w.bid(id, &a, 1, 5, 5, 1);
+    // a has committed, so revoking a and b together changes nothing.
+    assert_eq!(w.tb.try_revoke(&id, &both), Err(Ok(Error::AlreadyBid)));
+    assert!(w.tb.approved(&id, &b));
+    w.tb.revoke(&id, &Vec::from_array(&w.env, [b.clone()]));
+    assert!(!w.tb.approved(&id, &b));
+    let c = w.tb.commitment(&id, &b, &1, &5, &w.salt(2));
+    assert_eq!(w.tb.try_commit(&id, &b, &c, &5), Err(Ok(Error::NotApproved)));
+    let plain = w.tb.create(&seller, &w.terms(1, 1, 3, 2));
+    assert_eq!(w.tb.try_revoke(&plain, &both), Err(Ok(Error::NoAllowlist)));
+    w.advance(4);
+    assert_eq!(w.tb.try_revoke(&id, &Vec::from_array(&w.env, [b.clone()])), Err(Ok(Error::NotCommitPhase)));
+}
+
+/// commit + reveal + CLAIM_GRACE must fit in the network's maximum TTL.
+#[test]
+fn windows_must_fit_the_maximum_ttl() {
+    let w = World::new();
+    w.env.ledger().set_max_entry_ttl(1_000_000);
+    let seller = w.actor(5, 0);
+    assert_eq!(w.tb.try_create(&seller, &w.terms(1, 1, 500_000, 400_000)), Err(Ok(Error::BadWindows)));
+    assert!(w.tb.try_create(&seller, &w.terms(1, 1, 400_000, 400_000)).is_ok());
 }
 
 /// A token that delivers one unit less than it is asked to move.
@@ -452,7 +639,8 @@ fn many_bidders_keep_the_book_bounded() {
     let w = World::new();
     let supply = (BOOK_MAX - 1) as i128;
     let seller = w.actor(supply, 0);
-    let n: u32 = 300;
+    // TB_BIDDERS lowers the count for quicker runs (mutate.py uses 130).
+    let n: u32 = std::env::var("TB_BIDDERS").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
     w.env.cost_estimate().budget().reset_unlimited();
     let id = w.tb.create(&seller, &w.terms(supply, 1, 2, 2));
     let mut who = std::vec::Vec::new();
@@ -486,6 +674,11 @@ fn many_bidders_keep_the_book_bounded() {
     std::println!(
         "capacity: {n} bidders, book max {max_len}, worst reveal {reveal_cpu} cpu insns, settle {settle_cpu} cpu insns {settle_mem} bytes"
     );
+    // Testnet allows 400 million instructions and 40 MB per transaction
+    // (ledger configuration read on 2026-12-22); stay far below both.
+    assert!(reveal_cpu < 20_000_000, "reveal {reveal_cpu}");
+    assert!(settle_cpu < 20_000_000, "settle {settle_cpu}");
+    assert!(settle_mem < 10_000_000, "settle memory {settle_mem}");
     // Same result as clearing over every bid: sort by (price desc, commit order).
     let mut order: std::vec::Vec<usize> = (0..n as usize).collect();
     order.sort_by(|x, y| prices[*y].cmp(&prices[*x]).then(x.cmp(y)));
@@ -510,7 +703,10 @@ fn storage_stays_live_through_windows_and_claims() {
     let w = World::new();
     let seller = w.actor(1, 0);
     let a = w.actor(0, 100);
+    let sealed = w.actor(0, 100_000);
     let id = w.tb.create(&seller, &w.terms(1, 1, 50_000, 40_000));
+    // A bid that is never revealed must stay live just as long.
+    w.bid(id, &sealed, 1, 3, 40_000, 9);
     let tb = w.tb.address.clone();
     let need = |a: &Auction| a.reveal_end - w.env.ledger().sequence() + CLAIM_GRACE;
     let au = w.tb.auction(&id);
@@ -536,9 +732,12 @@ fn storage_stays_live_through_windows_and_claims() {
         assert!(p.get_ttl(&Key::Auction(id)) >= CLAIM_GRACE);
         assert!(p.get_ttl(&Key::Book(id)) >= CLAIM_GRACE);
         assert!(p.get_ttl(&Key::Bid(id, a.clone())) >= CLAIM_GRACE - 40_000);
+        assert!(p.get_ttl(&Key::Bid(id, sealed.clone())) >= CLAIM_GRACE);
     });
     w.advance(CLAIM_GRACE - 50_000);
     assert_eq!(w.tb.claim(&id, &a), (1, 4));
+    // 1 basis point of 40,000 is locked; the rest comes back.
+    assert_eq!(w.tb.claim_refund(&id, &sealed), 40_000 - 4);
 }
 
 #[test]
@@ -563,12 +762,17 @@ fn events_are_published() {
     w.tb.settle(&id);
     assert_eq!(
         w.env.events().all().filter_by_contract(&tb),
-        [Cleared { id, sold: 1, price: 2, forfeited: 0 }.to_xdr(&w.env, &tb)]
+        [Cleared { id, sold: 1, price: 2, proceeds: 2, forfeited: 0 }.to_xdr(&w.env, &tb)]
     );
-    w.tb.claim(&id, &a);
+    w.tb.claim_units(&id, &a);
     assert_eq!(
         w.env.events().all().filter_by_contract(&tb),
-        [Claimed { id, owner: a.clone(), lot: 1, pay: 4 }.to_xdr(&w.env, &tb)]
+        [Claimed { id, owner: a.clone(), lot: 1, pay: 0 }.to_xdr(&w.env, &tb)]
+    );
+    w.tb.claim_refund(&id, &a);
+    assert_eq!(
+        w.env.events().all().filter_by_contract(&tb),
+        [Claimed { id, owner: a.clone(), lot: 0, pay: 4 }.to_xdr(&w.env, &tb)]
     );
 }
 
@@ -598,7 +802,7 @@ fn commitment_matches_shell_helper() {
         let got = std::string::String::from_utf8(out.stdout).unwrap();
         assert_eq!(got.trim(), hex(&want), "case id {id}");
     }
-    // The first case is also the fixed vector printed in the README.
+    // The first case is also the fixed vector that web/test.mjs checks.
     let who = Address::from_string(&String::from_str(&w.env, cases[0].1));
     let c = w.tb.commitment(&7, &who, &3, &1_250_000, &BytesN::from_array(&w.env, &[0xab; 32]));
     assert_eq!(hex(&c.to_array()), COMMITMENT_VECTOR);

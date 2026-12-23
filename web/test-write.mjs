@@ -45,7 +45,7 @@ async function submit(kp, op, soroban) {
     .addOperation(op)
     .setTimeout(120)
     .build();
-  if (soroban) tx = await rpc.prepareTransaction(tx);
+  if (soroban) tx = await tb.retry(() => rpc.prepareTransaction(tx));
   tx.sign(kp);
   const sent = await rpc.sendTransaction(tx);
   if (sent.status === "ERROR") throw new Error("rejected: " + show(sent.errorResult));
@@ -87,25 +87,33 @@ const client = await sdk.contract.Client.from({
   publicKey: seller.publicKey(),
   ...sdk.contract.basicNodeSigner(seller, net.passphrase),
 });
-const created = await client.create({
+const created = await tb.retry(() => client.create({
   seller: seller.publicKey(),
   terms: {
-    lot_token: lot, pay_token: pay, supply: 10n * UNIT, reserve: 1n, min_quantity: UNIT, min_deposit: UNIT,
-    forfeit_bps: 0, allowlist: false, commit_ledgers: 14, reveal_ledgers: 10,
+    lot_token: lot, pay_token: pay, supply: 10n * UNIT, lot_unit: UNIT, reserve: 9_700_000n, min_quantity: UNIT,
+    min_deposit: UNIT, forfeit_bps: 100, allowlist: false, commit_ledgers: 14, reveal_ledgers: 10,
   },
-});
+}));
 const sentCreate = await created.signAndSend();
 const id = sentCreate.result.unwrap();
 console.log("auction", String(id));
 
 const a = await tb.read(sdk, net, contract, "auction", { id });
 check("read auction", a.seller === seller.publicKey() && a.terms.supply === 10n * UNIT);
+// A wrong call shows a named error, as the page shows it.
+try {
+  await tb.read(sdk, net, contract, "auction", { id: 999999n });
+  check("unknown auction is refused", false);
+} catch (e) {
+  check("unknown auction shows a named error", tb.explain(e).startsWith("NoAuction:"), tb.explain(e));
+}
 
 const me = bidder.publicKey();
 const quantity = 2n * UNIT;
-const price = 3n;
+const price = tb.parseAmount("0.985"); // 0.985 XLM per WEBT
 const salt = tb.randomSalt();
 const c = await tb.commitment(id, me, quantity, price, salt);
+check("the page's cost function matches the contract's rounding", tb.cost(quantity, price, UNIT) === tb.parseAmount("1.97"));
 const commit = await tb.send(sdk, net, contract, me, "commit", { id, bidder: me, commitment: c, deposit: 10n * UNIT }, signer(bidder));
 console.log("commit", commit.hash);
 const b = await tb.read(sdk, net, contract, "bid", { id, bidder: me });
@@ -119,13 +127,17 @@ check("reveal accepted", (await tb.read(sdk, net, contract, "bid", { id, bidder:
 await waitPast(a.reveal_end);
 const st = await tb.send(sdk, net, contract, me, "settle", { id }, signer(bidder));
 console.log("settle", st.hash);
-const claim = await tb.send(sdk, net, contract, me, "claim", { id, bidder: me }, signer(bidder));
-console.log("claim", claim.hash);
-// Only bid, undersubscribed: price is the reserve, 1 XLM per WEBT.
-check("claim pays 2 WEBT and 8 XLM", show(claim.result) === show([2n * UNIT, 8n * UNIT]), show(claim.result));
+// Only bid, undersubscribed: the price is the reserve, 0.97 XLM per WEBT,
+// so 2 WEBT cost 1.94 XLM.
+const refund = await tb.send(sdk, net, contract, me, "claim_refund", { id, bidder: me }, signer(bidder));
+console.log("claim_refund", refund.hash);
+check("refund is 10 - 1.94 = 8.06 XLM", show(refund.result) === show(tb.parseAmount("8.06")), show(refund.result));
+const units = await tb.send(sdk, net, contract, me, "claim_units", { id, bidder: me }, signer(bidder));
+console.log("claim_units", units.hash);
+check("units are 2 WEBT", show(units.result) === show(2n * UNIT), show(units.result));
 const sc = await tb.send(sdk, net, contract, seller.publicKey(), "claim_seller", { id }, signer(seller));
 console.log("claim_seller", sc.hash);
-check("seller claim pays 8 unsold WEBT and 2 XLM", show(sc.result) === show([8n * UNIT, 2n * UNIT]), show(sc.result));
+check("seller gets 8 unsold WEBT and 1.94 XLM", show(sc.result) === show([8n * UNIT, tb.parseAmount("1.94")]), show(sc.result));
 
 if (failed) {
   console.log(`${failed} check(s) failed`);
