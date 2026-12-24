@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tenderbox</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%231f5f8b'/%3E%3Cpath d='M4 5h8M8 5v7' stroke='%23ffffff' stroke-width='2'/%3E%3C/svg%3E">
 <script src="https://cdn.jsdelivr.net/npm/@stellar/stellar-sdk@17.4.0/dist/stellar-sdk.min.js" integrity="sha384-XFLlFedMV0w1RG+x1e/VrR49BGtuDQzvn5/guUY+sDYOP/+yiKIVgBn8OuTH/eye" crossorigin="anonymous"></script>
 <script src="https://unpkg.com/@stellar/varial-sdk@7.0.0/build/index.min.js" integrity="sha384-lzvSjmEw9dH/7dv1rpOH1AVh8Mf27+S6hwGF2mUlWb/1n40fO8rKqJWc8HascKd7" crossorigin="anonymous"></script>
 <style>
@@ -206,18 +207,39 @@ function logTx(label, hash) {
 const contractId = () => $("contract").value.trim();
 const auctionId = () => BigInt($("auctionId").value.trim());
 
+// The wallet's network in words, for messages.
+function networkName(n) {
+  if (!n || !n.network) return "another network";
+  return n.network === "PUBLIC" ? "Main Net (PUBLIC)" : n.network;
+}
+function wrongNetwork(n) {
+  return new Error(`The wallet is set to ${networkName(n)}, and this page works only on Test Net, so the wallet will not sign. Open the wallet, choose Test Net under Settings > Network, then press Connect again.`);
+}
+async function walletOnTestnet() {
+  if (!wallet.getNetwork) return true;
+  const n = await wallet.getNetwork();
+  if (n && n.networkPassphrase && n.networkPassphrase !== net.passphrase) throw wrongNetwork(n);
+  return true;
+}
+
+// Connects the wallet. Any failure leaves the page disconnected, with the
+// reason in the status line.
 async function connect() {
-  if (!wallet) throw new Error("the Varial SDK did not load");
-  const c = await wallet.isConnected();
-  if (!c.isConnected) throw new Error("Varial (formerly Freighter) is not installed in this browser");
-  const r = await wallet.requestAccess();
-  if (r.error) throw new Error(r.error.message || String(r.error));
-  me = r.address;
-  const n = wallet.getNetwork ? await wallet.getNetwork() : {};
-  if (n.networkPassphrase && n.networkPassphrase !== net.passphrase) {
-    $("who").textContent = "Connected as " + me + ", but the wallet is on " + (n.network || "another network") + ". Switch it to Testnet.";
-    log("wallet is not on testnet", "bad");
-    return;
+  me = null;
+  $("who").textContent = "Not connected.";
+  refreshControls();
+  try {
+    if (!wallet) throw new Error("the Varial SDK did not load");
+    const c = await wallet.isConnected();
+    if (!c.isConnected) throw new Error("Varial (formerly Freighter) is not installed in this browser");
+    const r = await wallet.requestAccess();
+    if (r.error) throw new Error(r.error.message || String(r.error));
+    if (!r.address) throw new Error("The wallet did not share an account. Unlock it, then press Connect again.");
+    await walletOnTestnet();
+    me = r.address;
+  } catch (e) {
+    $("who").textContent = "Not connected: " + tb.explain(e);
+    throw e;
   }
   $("who").textContent = "Connected as " + me + " on Testnet.";
   log("connected " + me);
@@ -353,16 +375,25 @@ async function seal() {
 
 // Signs as `who`, the account that was connected when the action started.
 // If the wallet's active account has changed since, it stops instead.
+// Before asking for a signature it checks that the wallet is on Test Net,
+// unlocked, and on that account; if the wallet refuses, it checks the network
+// again, because the wallet reports a network refusal the same way as a
+// person pressing Reject.
 function signer(who) {
   return async (xdr) => {
+    await walletOnTestnet();
     if (wallet.getAddress) {
       const cur = await wallet.getAddress();
-      if (cur && cur.address && cur.address !== who) {
+      if (!cur || !cur.address) throw new Error("The wallet is locked. Unlock it, then try again.");
+      if (cur.address !== who) {
         throw new Error(`The wallet's active account is now ${tb.short(cur.address)}, but this action started as ${tb.short(who)}. Switch the wallet back, or press Connect to use the new account.`);
       }
     }
     const r = await wallet.signTransaction(xdr, { networkPassphrase: net.passphrase, address: who });
-    if (r.error) throw new Error(r.error.message || String(r.error));
+    if (r.error) {
+      await walletOnTestnet();
+      throw new Error(r.error.message || String(r.error));
+    }
     return r.signedTxXdr;
   };
 }
@@ -567,9 +598,17 @@ for (const id of ["sLot", "sPay", "sSupply", "sUnit", "sReserve", "sMinQty", "sM
 const ACTIONS = ["connect", "load", "deployToken", "trustLot", "create", "approve", "revoke", "checkApproved",
   "seal", "commit", "reveal", "settle", "claimRefund", "claimUnits", "claimSeller"];
 
+// Controls that need a connected wallet.
+const NEEDS_WALLET = new Set(["deployToken", "trustLot", "create", "approve", "revoke", "seal", "commit", "reveal",
+  "settle", "claimRefund", "claimUnits", "claimSeller"]);
+
+function refreshControls() {
+  for (const a of ACTIONS) $(a).disabled = busy || (NEEDS_WALLET.has(a) && !me) || (a === "commit" && !sealed);
+}
+
 function setBusy(on, id) {
   busy = on;
-  for (const a of ACTIONS) $(a).disabled = on || (a === "commit" && !sealed);
+  refreshControls();
   const b = $(id);
   if (on) {
     b.dataset.label = b.textContent;
@@ -603,6 +642,7 @@ function on(id, resultId, fn) {
   });
 }
 
+refreshControls();
 on("connect", "rWallet", connect);
 on("load", "rWallet", load);
 on("deployToken", "rTokens", deployToken);

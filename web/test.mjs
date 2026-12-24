@@ -65,8 +65,8 @@ for (const [, url, integrity] of scripts) {
     check("fetch " + url, false, String(e));
   }
 }
-const absolute = [...html.matchAll(/(?:src|href)="([^"]+)"/g)].map((m) => m[1]).filter((u) => !u.startsWith("./") && !scripts.some((x) => x[1] === u));
-check("every other URL in the page is relative", absolute.length === 0, absolute.join(" "));
+const absolute = [...html.matchAll(/(?:src|href)="([^"]+)"/g)].map((m) => m[1]).filter((u) => !u.startsWith("./") && !u.startsWith("data:") && !scripts.some((x) => x[1] === u));
+check("every other URL in the page is relative or inline", absolute.length === 0, absolute.join(" "));
 
 const contract = process.argv[2] || process.env.TENDERBOX_CONTRACT;
 if (contract) {

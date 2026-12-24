@@ -87,17 +87,36 @@ await page.exposeFunction("__signWithTestKey", async (xdr, address) => {
   t.sign(keys[address]);
   return t.toXDR();
 });
+// It follows what the real extension (Varial Wallet 5.54.0) was seen to do:
+// a refusal, by the person or because the wallet is on another network, is
+// {signedTxXdr: "", signerAddress: "", error: {code: -4, message}}; a locked
+// wallet's getAddress returns {address: ""}; connection approval is per
+// account and network; signing for another account makes it the active one.
+// The test sets window.__wallet to change the network, lock the wallet, or
+// make the person cancel a connection or reject a signature.
 await page.addInitScript(({ first, passphrase }) => {
+  const nets = { TESTNET: passphrase, PUBLIC: "Public Global Stellar Network ; September 2015" };
+  const refused = { signedTxXdr: "", signerAddress: "", error: { code: -4, message: "The user rejected this request." } };
   window.__account = first;
+  window.__wallet = { network: "TESTNET", locked: false, cancelConnect: false, rejectSign: false, networkOnSign: null, approved: new Set() };
+  const w = window.__wallet;
   window.freighterApi = {
     isConnected: async () => ({ isConnected: true }),
-    requestAccess: async () => ({ address: window.__account }),
-    getNetwork: async () => ({ network: "TESTNET", networkPassphrase: passphrase }),
-    getAddress: async () => ({ address: window.__account }),
-    signTransaction: async (xdr, opts) => ({
-      signedTxXdr: await window.__signWithTestKey(xdr, (opts && opts.address) || window.__account),
-      signerAddress: window.__account,
-    }),
+    requestAccess: async () => {
+      if (w.cancelConnect) return { address: "", error: refused.error };
+      w.approved.add(`${window.__account}|${w.network}`);
+      return { address: window.__account };
+    },
+    getNetwork: async () => ({ network: w.network, networkPassphrase: nets[w.network] }),
+    getAddress: async () => ({ address: w.locked ? "" : window.__account }),
+    signTransaction: async (xdr, opts) => {
+      if (w.networkOnSign) w.network = w.networkOnSign;
+      if (w.rejectSign || w.network !== "TESTNET" || w.locked) return refused;
+      const who = (opts && opts.address) || window.__account;
+      const signed = await window.__signWithTestKey(xdr, who);
+      window.__account = who;
+      return { signedTxXdr: signed, signerAddress: who };
+    },
   };
 }, { first: seller.publicKey(), passphrase: net.passphrase });
 await page.route(/varial-sdk/, (route) => route.abort());
@@ -152,6 +171,35 @@ await page.fill("#contract", contract);
 // The seller opens an auction from the page.
 await become(seller);
 check("connect shows the account on Testnet", /on Testnet/.test(await page.locator("#who").textContent()));
+// Wallet states the real extension showed, with nothing sent to the network.
+const wallet = (k) => page.evaluate((x) => Object.assign(window.__wallet, x), k);
+await wallet({ network: "PUBLIC" });
+await page.click("#connect");
+await page.waitForFunction(() => /Not connected/.test(document.getElementById("who").textContent));
+let st = await page.evaluate(() => ({ who: document.getElementById("who").textContent, res: document.getElementById("rWallet").textContent, create: document.getElementById("create").disabled, approve: document.getElementById("approve").disabled, load: document.getElementById("load").disabled }));
+check("connecting with the wallet on Main Net leaves the page not connected and names the network", /^Not connected: The wallet is set to Main Net \(PUBLIC\)/.test(st.who) && /Settings > Network/.test(st.who), st.who);
+check("its result line is an error, not Done.", st.res !== "Done." && /Main Net/.test(st.res), st.res);
+check("actions that need a wallet are disabled, reading still works", st.create && st.approve && !st.load);
+await wallet({ network: "TESTNET" });
+await become(seller);
+await wallet({ cancelConnect: true });
+await page.click("#connect");
+await page.waitForFunction(() => /Not connected/.test(document.getElementById("who").textContent));
+check("a cancelled Connect replaces the old status", /^Not connected: The user rejected this request\./.test(await page.locator("#who").textContent()), await page.locator("#who").textContent());
+await wallet({ cancelConnect: false });
+await become(seller);
+await page.fill("#tCode", "LCK");
+await wallet({ network: "PUBLIC" });
+await act("#deployToken", /Main Net/, "with the wallet switched to Main Net after Connect, signing stops with the network message");
+check("the network message is not the rejection text", /^The wallet is set to Main Net \(PUBLIC\)/.test(await page.locator("#rTokens").textContent()), await page.locator("#rTokens").textContent());
+await wallet({ network: "TESTNET", networkOnSign: "PUBLIC" });
+await act("#deployToken", /Main Net/, "a refusal that comes back from the wallet is checked against its network");
+await wallet({ network: "TESTNET", networkOnSign: null, rejectSign: true });
+await act("#deployToken", /The user rejected this request/, "a real rejection still reads as a rejection");
+await wallet({ rejectSign: false, locked: true });
+await act("#deployToken", /wallet is locked/, "a locked wallet stops the action with an unlock message");
+check("the locked message says what to do", (await page.locator("#rTokens").textContent()) === "The wallet is locked. Unlock it, then try again.");
+await wallet({ locked: false });
 await page.fill("#tCode", "PAGE");
 await act("#deployToken", /set up token: [0-9a-f]{64}/, "the seller sets up its token from the page");
 check("the token is put into the sell form", (await page.inputValue("#sLot")) === `PAGE:${seller.publicKey()}`);
