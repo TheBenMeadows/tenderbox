@@ -1,5 +1,7 @@
 # Tenderbox
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/TheBenMeadows/tenderbox/badge)](https://scorecard.dev/viewer/?uri=github.com/TheBenMeadows/tenderbox)
+
 Tenderbox is a Soroban contract and a small web page for selling a tokenized bill (or any Stellar token) to a set of approved buyers in a sealed-bid, single-price auction, the way US Treasury bills are auctioned. The issuer escrows the units for sale and names the payment token. Approved buyers send a hidden bid (how many units, and the most they will pay per unit, for example 0.985 dollars for a bill with a face value of 1) with a deposit. Once bids are revealed, units go to the highest prices first, and every winner pays the same price per unit: the highest price that lost a unit, or the issuer's reserve if no unit above the reserve went unsold.
 
 With one unit for sale this is the classic second-price (Vickrey) auction. With many units and one unit per buyer it is the (N+1)th-price auction. In both cases bidding what the units are really worth to you is the best strategy among honest bidders, because your own bid decides whether you win, not what you pay.
@@ -234,5 +236,6 @@ A second run, from a clean clone of this repository with fresh friendbot identit
 - `scripts/commitment.sh` handles values up to 18 digits.
 - The page has been run end to end with the real Varial Wallet 5.54.0 release build (Chromium, automated) and is tested on every change with a stand-in wallet; the browser-store build, Firefox and the sidebar mode were not tried.
 - The page's sell form takes tokens by contract id, `native`, or `CODE:ISSUER`; "Set up my token" makes a token issued by the connected account, which suits testnet trials, not a real issuance. Approving or revoking many bidders is one transaction per list, so a very long list may need splitting.
-- The headless tests' npm install pins `axios` 1.21.1 (an override in `web/package.json`), because the SDK's own pin, 1.20.0, has a published high-severity advisory (GHSA-6746-99mh-37fc). The SDK's browser bundle that the page loads does not contain axios.
+- The headless tests' npm install pins `axios` 1.23.0 (an override in `web/package.json`), because the SDK's own pin, 1.20.0, has published advisories (GHSA-6746-99mh-37fc, high, and GHSA-26pv-57r2-4g6r, fixed in 1.22.0). The SDK's browser bundle that the page loads does not contain axios.
+- Some Rust crates in `Cargo.lock` that only the native test build uses carry RustSec advisories; SECURITY.md lists them and why each is accepted.
 - Testnet is reset from time to time. If the ids below are gone, `scripts/testnet-demo.sh` re-creates the whole run.

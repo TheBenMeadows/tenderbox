@@ -1,0 +1,23 @@
+# Weekly update pull requests for Cargo.lock, web/package-lock.json and the actions in
+# .github/workflows/. Dependabot waits 7 days after a release before it proposes it. Dependabot
+# does not raise alerts for RUSTSEC-only advisories, so SECURITY.md says how those are checked.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
