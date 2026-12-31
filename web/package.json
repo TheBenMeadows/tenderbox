@@ -8,7 +8,7 @@
   },
   "devDependencies": {
     "@stellar/stellar-sdk": "17.4.0",
-    "playwright-core": "1.66.0"
+    "playwright-core": "1.66.1"
   },
   "overrides": {
     "axios": "1.23.0"
