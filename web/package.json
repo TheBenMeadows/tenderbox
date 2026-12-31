@@ -11,6 +11,6 @@
     "playwright-core": "1.66.0"
   },
   "overrides": {
-    "axios": "1.21.1"
+    "axios": "1.23.0"
   }
 }
